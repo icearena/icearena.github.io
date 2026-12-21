@@ -476,7 +476,7 @@ body{background:var(--mil-bg);}
 }
 
 /* ---------- 屏幕四角框线 + 角标文字 ---------- */
-.mil-frame{position:absolute;inset:12px;z-index:3;pointer-events:none;}
+.mil-frame{position:fixed;z-index:3;pointer-events:none;inset:calc(12px + env(safe-area-inset-top,0px)) calc(12px + env(safe-area-inset-right,0px)) calc(12px + env(safe-area-inset-bottom,0px)) calc(12px + env(safe-area-inset-left,0px));}
 .mil-frame i{position:absolute;width:26px;height:26px;border:2px solid rgba(230,178,60,.75);}
 .mil-frame i.tl{left:0;top:0;border-right:none;border-bottom:none;}
 .mil-frame i.tr{right:0;top:0;border-left:none;border-bottom:none;}
@@ -704,7 +704,7 @@ input[type=range]:focus{border:none;box-shadow:none;}
   .cfgchip{padding:5px 9px;}
   .cfgchip b{font-size:12px;}
   .roomitem{padding:7px 10px;}
-  .mil-frame{inset:6px;}
+  .mil-frame{inset:calc(6px + env(safe-area-inset-top,0px)) calc(6px + env(safe-area-inset-right,0px)) calc(6px + env(safe-area-inset-bottom,0px)) calc(6px + env(safe-area-inset-left,0px));}
   .mil-frame .mil-tag,.mil-frame .mil-tag-r{display:none;}
 }
 @media (max-width:700px){
@@ -10135,6 +10135,11 @@ window.SFX_DATA = {
   const ROOM_CT_SIZE = 5;
   const ROOM_SP_SIZE = 2;
   const ROOM_KINDS = ['T', 'CT', 'SP'];
+  // 补位机器人：占一个 T / CT 战斗位，站桩不动、不开火，其余（被打死、3 秒复活、计分、
+  // 军备竞赛升降级）一律沿用普通玩家的同一套代码，所以「重生机制与玩家一致」是结构性保证
+  const BOT_ID_BASE = 7000;        // 机器人 id 段，避开玩家 id（从 2 起）和训练靶 900/901
+  const BOT_LIMIT = 10;            // 最多补满 5v5 的十个战斗位
+  let botIdSeq = 0;                // 机器人编号：只增不减，避免删了再加时 id 复用让客户端认成旧实体
 
   /* 对局模式清单：以后加模式只往这里加一条，房间界面会自动多一个选项 */
   const MATCH_MODES = [
@@ -10437,7 +10442,12 @@ window.SFX_DATA = {
       if (p.id === G.localId) return;
       const pos = roomOfId(p.id);
       const ready = !!(pos && G.room[pos.kind][pos.idx].ready);
-      if (ready) enterMatch(p);
+      if (ready) {
+        // 机器人再播一次 join：它的名字不进快照，只靠 join / wel 名单传递，
+        // 这样开局那一刻新连进来的客户端也能立刻显示 BOT-x 而不是「玩家7001」
+        if (p.isBot) broadcast({ t: 'join', id: p.id, name: p.name, team: p.team, kills: 0, deaths: 0 });
+        enterMatch(p);
+      }
     });
     broadcastRoom();
   }
@@ -10583,6 +10593,109 @@ window.SFX_DATA = {
     return true;
   }
 
+  /* ---------- 补位机器人 ----------
+     机器人不是另一套实体：它就是 G.players 里一个普通 player，input 恒为 0（所以站在那一动不动、
+     也永远不开火），只多一个 isBot 标记。正因为走的是同一条数据通路，hostTick 里的
+     「死了 3 秒后 respawnPlayer + 2 秒复活保护」、applyDamage 里的扣血/爆头/计分、
+     快照同步、军备竞赛升枪，全都自动和玩家一模一样。 */
+  function botCount() {
+    let n = 0;
+    G.players.forEach(function (p) { if (p.isBot) n++; });
+    return n;
+  }
+
+  // 房主点「加一个机器人」：找一个空战斗位塞进去。观战位不给机器人（它是靶子，不是观众）
+  function hostAddBot() {
+    if (!G.isHost) { setStatus('hostStatus', '只有房主可以添加机器人。', 'err'); return null; }
+    if (G.started) { setStatus('hostStatus', '对局已经开始了，等回到房间再加机器人。', 'err'); return null; }
+    if (botCount() >= BOT_LIMIT) { setStatus('hostStatus', '机器人最多补满 10 个战斗位。', 'err'); return null; }
+    const nt = G.room.T.filter(Boolean).length, nc = G.room.CT.filter(Boolean).length;
+    let kind = (nt <= nc) ? 'T' : 'CT';           // 两边人数持平就往 T 塞，保持 5v5 平衡
+    let idx = roomFreeIdx(kind);
+    if (idx < 0) { kind = (kind === 'T') ? 'CT' : 'T'; idx = roomFreeIdx(kind); }
+    if (idx < 0) { setStatus('hostStatus', 'T / CT 位都坐满了，没有位置给机器人。', 'err'); return null; }
+
+    botIdSeq++;
+    const id = BOT_ID_BASE + botIdSeq, nm = 'BOT-' + botIdSeq;
+    const p = createPlayer(id, nm, kind);
+    p.isBot = true;
+    p.inPlay = false; p.spec = false;             // 和刚进房的人类一样，等房主开局才真正进场
+    const s = spawnPos(kind);
+    p.x = s.x; p.y = s.y || 0; p.z = s.z;
+    p.hasSmooth = false;
+    G.players.set(id, p);
+    roomSet(kind, idx, id, nm, true);             // 机器人默认就绪：房主一个人也能开局打靶
+    // 大厅里的人靠这条 join 拿到名字与队伍（快照里不带名字，晚建实体会显示成「玩家7001」）
+    broadcast({ t: 'join', id: id, name: nm, team: kind, kills: 0, deaths: 0 });
+    addFeed(esc(nm) + ' 补位进入房间');
+    broadcastRoom();
+    setStatus('hostStatus', nm + ' 已补位 · 站桩不开火，重生规则与玩家一致', 'ok');
+    return p;
+  }
+
+  // 单个删除：座位、玩家表、场上模型、客户端名单一起清
+  function removeBotById(pid) {
+    const p = G.players.get(pid);
+    if (!p || !p.isBot) return false;
+    const pos = roomOfId(pid);
+    if (pos) G.room[pos.kind][pos.idx] = null;
+    removePlayerMesh(p);
+    G.players.delete(pid);
+    broadcast({ t: 'leave', id: pid });
+    return true;
+  }
+
+  // 房主一键清场（点单个机器人的座位也能单独踢，走的是既有的踢人流程）
+  function hostClearBots() {
+    if (!G.isHost) return 0;
+    const ids = [];
+    G.players.forEach(function (p) { if (p.isBot) ids.push(p.id); });
+    for (let i = 0; i < ids.length; i++) removeBotById(ids[i]);
+    if (ids.length) {
+      addFeed('机器人已全部撤出房间');
+      broadcastRoom();
+      setStatus('hostStatus', '机器人已全部撤出。', 'ok');
+    }
+    return ids.length;
+  }
+
+  // 房间卡片里的机器人操作条：挂在「开始对局」按钮上方，只有房主看得见
+  function botBarBox() {
+    let el = document.getElementById('botBar');
+    if (el) return el;
+    const host = $('cardHost');
+    if (!host) return null;
+    el = document.createElement('div');
+    el.id = 'botBar';
+    el.style.cssText = 'margin:10px 0 6px;padding:9px 11px;border-radius:11px;display:flex;flex-wrap:wrap;'
+      + 'gap:8px;align-items:center;background:rgba(230,178,60,.09);border:1px solid rgba(230,178,60,.32);';
+    const be = host.querySelector('#btnEnter');
+    if (be && be.parentNode) be.parentNode.insertBefore(el, be);
+    else host.appendChild(el);
+    return el;
+  }
+
+  function renderBotBar() {
+    const box = botBarBox();
+    if (!box) return;
+    if (!G.isHost) { box.style.display = 'none'; return; }
+    box.style.display = '';
+    const n = botCount();
+    let h = '<div style="flex:1 1 100%;font-size:12px;line-height:1.5;color:#d6c482;letter-spacing:.4px;">'
+      + '补位机器人：站桩不动、不开火，被击杀后和玩家一样 3 秒复活</div>';
+    h += '<button class="btn mini" type="button" data-act="add">+ 机器人补位</button>';
+    h += '<button class="btn mini ghost" type="button" data-act="clear"' + (n ? '' : ' disabled') + '>撤掉全部' + (n ? '（' + n + '）' : '') + '</button>';
+    box.innerHTML = h;
+    Array.prototype.forEach.call(box.querySelectorAll('button'), function (b) {
+      b.onclick = function () {
+        const act = b.getAttribute('data-act');
+        if (act === 'add') hostAddBot();
+        else hostClearBots();
+        renderLobby();
+      };
+    });
+  }
+
   // 被踢的客户端：断开、清空房间状态、回主菜单并说明原因
   function kickedOut(name) {
     Net.leaving = true;      // 阻止自动重连
@@ -10668,6 +10781,7 @@ window.SFX_DATA = {
       });
     });
     renderSlotAct();
+    renderBotBar();
     renderCfg();
     updateRoomNameUI();
     const pos = roomOfId(G.localId);
@@ -11753,6 +11867,7 @@ window.SFX_DATA = {
       }
       G.players.forEach(function (p) {
         if (p.dead || !p.inPlay || p.spec || !it.active) return;
+        if (p.isBot) return;                 // 机器人不拾取：否则会站着把出生点旁的血包/枪自动吸走
         const dx = p.x - it.x, dz = p.z - it.z, dy = p.y - it.y;
         if (dx * dx + dz * dz > 1.4 * 1.4) return;
         if (Math.abs(dy) > 1.6) return;
@@ -12622,7 +12737,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.22';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.23';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -16823,7 +16938,8 @@ window.SFX_DATA = {
         p.inPlay = false; p.spec = false; p.dead = false; p.deadAt = 0; p.hp = MAX_HP;
         removePlayerMesh(p);
         const pos = roomOfId(p.id);
-        if (pos) G.room[pos.kind][pos.idx].ready = false;
+        // 机器人回房间后保持「已就绪」：它没有准备按钮，清成 false 就再也进不了下一局
+        if (pos) G.room[pos.kind][pos.idx].ready = !!p.isBot;
       });
       broadcastRoom();
       broadcast({ t: 'lobby' });
