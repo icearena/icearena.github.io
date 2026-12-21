@@ -1082,9 +1082,9 @@ window.SFX_DATA = {
       auto: true, spread: 0.019, moveSpread: 0.040, range: 100, sound: 'p90', reload: 3.3, recV: 0.016, recH: 0.012,
       pattern: 'p90', bloomAdd: 0.008, bloomMax: 0.030, wallPen: 0.28 },
     { id: 'm3', name: '新星', slot: 1, dmg: 20, pen: 0.50, rmod: 0.95, rpm: 68.57, magSize: 8, maxReserve: 32,
-      auto: false, pellets: 9, spread: 0.055, moveSpread: 0.030, range: 45, sound: 'm3', reload: 4.6, recV: 0.100, recH: 0.030, wallPen: 0.05 },
+      auto: false, pellets: 9, spread: 0.055, moveSpread: 0.030, range: 76.2, falloff: 76.2, sound: 'm3', reload: 4.6, recV: 0.100, recH: 0.030, wallPen: 0.05 },
     { id: 'xm1014', name: 'XM1014', slot: 1, dmg: 20, pen: 0.57, rmod: 0.95, rpm: 240, magSize: 7, maxReserve: 32,
-      auto: true, pellets: 6, spread: 0.060, moveSpread: 0.035, range: 45, sound: 'xm1014', reload: 2.8, recV: 0.060, recH: 0.025, wallPen: 0.05 },
+      auto: true, pellets: 6, spread: 0.060, moveSpread: 0.035, range: 77.42, falloff: 77.42, sound: 'xm1014', reload: 2.8, recV: 0.060, recH: 0.025, wallPen: 0.05 },
     { id: 'galil', name: '加利尔 AR', slot: 1, dmg: 30, pen: 0.79, rmod: 0.98, rpm: 685.71, magSize: 35, maxReserve: 90,
       auto: true, spread: 0.015, moveSpread: 0.055, range: 130, sound: 'galil', reload: 2.6, recV: 0.042, recH: 0.022,
       pattern: 'ak', bloomAdd: 0.009, bloomMax: 0.034, wallPen: 0.50 },
@@ -2162,11 +2162,12 @@ window.SFX_DATA = {
   }
 
   // 圆柱体（木桶/铁桶）：碰撞按外接方框近似，够用且省事
-  function addCyl(cx, cy, cz, r, h, mat, noCollide, layX, noPen) {
+  function addCyl(cx, cy, cz, r, h, mat, noCollide, layX, noPen, layZ) {
     const geo = new THREE.CylinderGeometry(r, r, h, 10);
     const m = new THREE.Mesh(geo, mat);
     m.position.set(cx, cy, cz);
-    if (layX) m.rotation.x = Math.PI / 2;   // 立起来的圆盘（车轮）
+    if (layX) m.rotation.x = Math.PI / 2;   // 轴沿 Z
+    else if (layZ) m.rotation.z = Math.PI / 2;   // 轴沿 X（车长沿 Z 时的车轮）
     worldGroup.add(m);
     if (!noCollide) {
       const q = r * 0.72;
@@ -5753,6 +5754,7 @@ window.SFX_DATA = {
       /* ---------- 客房正面：墙裙 / 门套 / 门扇 / 门牌 / 窗 / 壁灯 ---------- */
       function roomFront(r, y0, dc, label, idx) {
         const x0 = r[0], x1 = r[1];
+        const doorWest = dc < (x0 + x1) / 2;   // 205 的门洞挪到西侧：窗、门牌、壁灯镜像到门洞另一侧，避免窗盖在门上
         // 青绿墙裙（门洞两侧，贴墙面 2.5cm）+ 白色压条
         vs(x0, dc - 0.60, y0 + 0.02, y0 + 1.02, -11.80, -11.775, mTeal);
         vs(dc + 0.60, x1, y0 + 0.02, y0 + 1.02, -11.80, -11.775, mTeal);
@@ -5768,18 +5770,26 @@ window.SFX_DATA = {
         vs(dc + 0.592, dc + 0.608, y0 + 0.42, y0 + 0.94, -12.82, -12.28, mDoorPanel);
         vs(dc + 0.592, dc + 0.608, y0 + 1.20, y0 + 1.80, -12.82, -12.28, mDoorPanel);
         vs(dc + 0.50, dc + 0.545, y0 + 0.98, y0 + 1.08, -12.96, -12.82, mSteel);   // 门把手
-        // 门牌（门东侧的墙上，1.6m 高）
-        vs(dc + 0.66, dc + 0.895, y0 + 1.62, y0 + 1.725, -11.80, -11.788, plateMat(label));
-        // 窗：白色窗套 + 十字窗棂 + 窗台（亮灯/熄灯交替）
-        const wx0 = x0 + 0.34, wx1 = x0 + 1.58;
-        vs(x0 + 0.27, x0 + 1.65, y0 + 0.99, y0 + 2.21, -11.80, -11.75, mTrim);
+        // 门牌（门洞外侧的墙上，1.6m 高；门洞在西侧时挂到门西边）
+        if (doorWest) vs(dc - 0.895, dc - 0.66, y0 + 1.62, y0 + 1.725, -11.80, -11.788, plateMat(label));
+        else vs(dc + 0.66, dc + 0.895, y0 + 1.62, y0 + 1.725, -11.80, -11.788, plateMat(label));
+        // 窗：白色窗套 + 十字窗棂 + 窗台（亮灯/熄灯交替；永远开在门洞的另一侧，不和门洞重叠）
+        const fA = doorWest ? x1 - 1.65 : x0 + 0.27, fB = doorWest ? x1 - 0.27 : x0 + 1.65;
+        const wx0 = doorWest ? x1 - 1.58 : x0 + 0.34, wx1 = doorWest ? x1 - 0.34 : x0 + 1.58;
+        const sA = doorWest ? x1 - 1.69 : x0 + 0.23, sB = doorWest ? x1 - 0.23 : x0 + 1.69;
+        vs(fA, fB, y0 + 0.99, y0 + 2.21, -11.80, -11.75, mTrim);
         vs(wx0, wx1, y0 + 1.06, y0 + 2.14, -11.75, -11.73, (idx % 3 === 1) ? mGlassDark : mGlassLit);
         vs((wx0 + wx1) / 2 - 0.025, (wx0 + wx1) / 2 + 0.025, y0 + 1.06, y0 + 2.14, -11.73, -11.705, mTrim);
         vs(wx0, wx1, y0 + 1.575, y0 + 1.625, -11.73, -11.705, mTrim);
-        vs(x0 + 0.23, x0 + 1.69, y0 + 0.93, y0 + 0.99, -11.80, -11.70, mTrim);
-        // 壁灯：深色背板 + 暖光灯罩
-        vs(dc - 0.88, dc - 0.62, y0 + 2.24, y0 + 2.58, -11.80, -11.77, mDark);
-        vs(dc - 0.85, dc - 0.65, y0 + 2.30, y0 + 2.52, -11.77, -11.62, mWarm);
+        vs(sA, sB, y0 + 0.93, y0 + 0.99, -11.80, -11.70, mTrim);
+        // 壁灯：深色背板 + 暖光灯罩（门洞另一侧上方）
+        if (doorWest) {
+          vs(dc + 0.62, dc + 0.88, y0 + 2.24, y0 + 2.58, -11.80, -11.77, mDark);
+          vs(dc + 0.65, dc + 0.85, y0 + 2.30, y0 + 2.52, -11.77, -11.62, mWarm);
+        } else {
+          vs(dc - 0.88, dc - 0.62, y0 + 2.24, y0 + 2.58, -11.80, -11.77, mDark);
+          vs(dc - 0.85, dc - 0.65, y0 + 2.30, y0 + 2.52, -11.77, -11.62, mWarm);
+        }
       }
       /* ---------- 一层：7 间客房门 + 前墙 ---------- */
       for (let i = 0; i < ROOM_X.length; i++) {
@@ -6189,15 +6199,17 @@ window.SFX_DATA = {
         const wl = [L0 + 0.78, L1 - 0.78];
         wl.forEach(function (lc) {
           if (alongX) {
-            addCyl(lc, 0.33, W0 - 0.03, 0.33, 0.24, mDark, true, false);
-            addCyl(lc, 0.33, W1 + 0.03, 0.33, 0.24, mDark, true, false);
-            addCyl(lc, 0.33, W0 - 0.06, 0.16, 0.25, mSteel, true, false);
-            addCyl(lc, 0.33, W1 + 0.06, 0.16, 0.25, mSteel, true, false);
+            // 车长沿 X：轮轴沿 Z（layX 把圆柱轴转到 Z）
+            addCyl(lc, 0.33, W0 - 0.03, 0.33, 0.24, mDark, true, true);
+            addCyl(lc, 0.33, W1 + 0.03, 0.33, 0.24, mDark, true, true);
+            addCyl(lc, 0.33, W0 - 0.06, 0.16, 0.25, mSteel, true, true);
+            addCyl(lc, 0.33, W1 + 0.06, 0.16, 0.25, mSteel, true, true);
           } else {
-            addCyl(W0 - 0.03, 0.33, lc, 0.33, 0.24, mDark, true, true);
-            addCyl(W1 + 0.03, 0.33, lc, 0.33, 0.24, mDark, true, true);
-            addCyl(W0 - 0.06, 0.33, lc, 0.16, 0.25, mSteel, true, true);
-            addCyl(W1 + 0.06, 0.33, lc, 0.16, 0.25, mSteel, true, true);
+            // 车长沿 Z：轮轴沿 X（layZ 把圆柱轴转到 X）
+            addCyl(W0 - 0.03, 0.33, lc, 0.33, 0.24, mDark, true, false, false, true);
+            addCyl(W1 + 0.03, 0.33, lc, 0.33, 0.24, mDark, true, false, false, true);
+            addCyl(W0 - 0.06, 0.33, lc, 0.16, 0.25, mSteel, true, false, false, true);
+            addCyl(W1 + 0.06, 0.33, lc, 0.16, 0.25, mSteel, true, false, false, true);
           }
         });
       }
@@ -9544,10 +9556,9 @@ window.SFX_DATA = {
     const x = Math.sin(seed * 12.9898 + salt * 78.233) * 43758.5453;
     return x - Math.floor(x);
   }
-  /* 1.22.0 弹道改版：不再做水平/大范围锥形散射。
-     普通枪：水平方向零偏移，只有随发数确定的一点点垂直微偏（amount 的 0.22 倍以内）；
-     霰弹：多颗弹丸在同一发里同时射出，沿垂直方向等距排开成一条竖线（幅度 0.55×amount），
-     水平仍为零偏移，再叠加弹道下坠形成"轻微弯曲的垂直弹道"。 */
+  /* 弹道：普通枪保持轻微垂直微偏；霰弹枪一次打出多颗弹丸，按圆形区域随机散布。
+     霰弹的散布量由 fireSpread() 控制：站立不动时 amount=0（全部弹丸沿准心同一点，不散射），
+     奔跑/跳跃/腾空时才按范围散布（每颗弹丸在圆盘内独立取点，面积均匀）。 */
   const BALL_K = 0.00032;            // 弹道下坠系数：y(t) = y0 + dir.y·t − BALL_K·t²（40 米约下落 0.5 米）
   function spreadDir(yaw, pitch, amount, seq) {
     if (amount <= 0) return dirFrom(yaw, pitch);
@@ -9556,9 +9567,14 @@ window.SFX_DATA = {
     return dirFrom(yaw, clamp(pitch + u * amount * 0.22, -1.5, 1.5));
   }
   function pelletDir(yaw, pitch, amount, seq, idx, n) {
-    const f = (n > 1) ? (idx / (n - 1) - 0.5) * 2 : 0;   // -1..1
-    const off = f * amount * 0.55;
-    return dirFrom(yaw, clamp(pitch + off, -1.5, 1.5));
+    if (!(amount > 0)) return dirFrom(yaw, pitch);    // 站定：零散射，多颗弹丸同一点
+    // 每颗弹丸独立取点：面积均匀的圆盘（r = sqrt(u)），比一条竖线更接近真实霰弹的圆形散布
+    const sd = (seq || 0) * 13.37 + idx * 7.19 + 0.731;
+    const r = Math.sqrt(detRand(sd, 2)) * amount * 0.55;
+    const th = detRand(sd, 5) * Math.PI * 2;
+    const ox = Math.cos(th) * r, oy = Math.sin(th) * r;
+    const cp = Math.max(0.25, Math.cos(pitch));
+    return dirFrom(yaw - ox / cp, clamp(pitch + oy, -1.5, 1.5));
   }
 
   function traceShotStraight(shooter, ox, oy, oz, dir, maxT, wallPen) {
@@ -11083,7 +11099,7 @@ window.SFX_DATA = {
     // 序号也用客户端上报的 fireSeq，保证射出的方向与客户端画出的弹道完全一致。
     // 房主本机开火：调用方已在后坐力递增之前算好这一发的散布（与本地预测/曳光同一份），直接沿用；
     // 远端玩家：由主机按上报的散布值（或当前状态）算，保证三方落点一致
-    const spread = (typeof preSpread === 'number' && isFinite(preSpread)) ? preSpread : currentSpread(p, w);
+    const spread = (typeof preSpread === 'number' && isFinite(preSpread)) ? preSpread : fireSpread(p, w);
     const spSeq = (typeof seq === 'number') ? seq : (p.shotCount || 0);
     const nPel0 = w.pellets || 1;
     const dir = (nPel0 > 1) ? pelletDir(aimYaw, aimPitch, spread, spSeq, 0, nPel0) : spreadDir(aimYaw, aimPitch, spread, spSeq);
@@ -11228,7 +11244,9 @@ window.SFX_DATA = {
     // 距离衰减按 CS 1.6 原版来：每 500 单位（1 单位 = 1 英寸 = 2.54 厘米，即 12.7 米）乘一次 rmod
     const dist = Math.hypot(victim.x - shooter.x, victim.z - shooter.z);
     let dmg = w.dmg * zoneMult * (wallMul || 1);
-    dmg *= Math.pow(w.rmod, dist / 12.7);
+    // 霰弹枪按 CS 1.6 FireBuckshots：每颗弹丸伤害 = 20 × (1 − 距离/最大射程)，线性衰减到射程末端归零
+    if (w.falloff) dmg *= Math.max(0, 1 - dist / w.falloff);
+    else dmg *= Math.pow(w.rmod, dist / 12.7);
 
     const helmetBefore = hasHelmet(victim);
     // 身体（胸 / 腹）只要有甲就吃减免；头只在「有头盔且有护甲」时吃；腿始终裸装
@@ -12604,7 +12622,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.21';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.22';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -12862,6 +12880,12 @@ window.SFX_DATA = {
     const scopeK = p.scoped ? 0.55 : 1;   // 开镜略微收敛散布
     return (w.spread + (moving ? w.moveSpread : 0) + air + (p.bloom || 0)) * crouchK * scopeK;
   }
+  // 实际开火用的散布：霰弹枪站立不动时完全无散射（弹丸打在准心同一点），
+  // 跑动 / 跳跃 / 腾空时才按范围散布；其他枪种照旧。
+  function fireSpread(p, w) {
+    if ((w.pellets || 1) > 1 && p.onGround && !isMoving(p)) return 0;
+    return currentSpread(p, w);
+  }
 
   // 第一人称枪口在摄像机空间的位置 → 世界坐标（弹道从这里出去）
   function vmMuzzleWorld() {
@@ -13017,7 +13041,7 @@ window.SFX_DATA = {
     const fireYaw = local.yaw, firePitch = local.pitch;
     const seq = (local.fireSeq = (local.fireSeq || 0) + 1);
     const origin = [local.x, eyeY, local.z];
-    const spread = currentSpread(local, w);
+    const spread = fireSpread(local, w);
     const nPelL = w.pellets || 1;
     const dir = (nPelL > 1) ? pelletDir(fireYaw, firePitch, spread, seq, 0, nPelL) : spreadDir(fireYaw, firePitch, spread, seq);
     const res = traceShot(local, local.x, eyeY, local.z, dir, w.range, w.wallPen);
@@ -13027,7 +13051,8 @@ window.SFX_DATA = {
     }
     if (window.__IAtest) {
       G.dbgRes = { hit: !!res.player, head: res.head, t: +res.t.toFixed(2), zone: res.zone ? res.zone.n : null,
-        hp: res.player ? res.player.hp : null, walls: res.walls, wallMul: +res.wallMul.toFixed(3), blocked: res.blocked };
+        hp: res.player ? res.player.hp : null, walls: res.walls, wallMul: +res.wallMul.toFixed(3), blocked: res.blocked,
+        spread: +spread.toFixed(5) };
     }
 
     kickRecoil(w);
