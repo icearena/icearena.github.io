@@ -8968,6 +8968,7 @@ window.SFX_DATA = {
     p.yaw = spawnYaw(p.team, s);
     p.pitch = 0;
     if (isGG()) ggEquip(p, true);     // 军备竞赛：复活后拿回自己那一级的枪
+    if (p.ai) { aiReset(p); aiEquip(p); }   // AI 机器人：清行为状态并重新发枪
 
     if (p.id === G.localId) {
       hideDeathScreen();
@@ -10371,11 +10372,21 @@ window.SFX_DATA = {
 
   // 开局消息统一带上房间当前的地图与模式。
   // 中途进场的人如果只按自己本地存的那张图建场景，就会在冻土房里看到旧货栈
-  function startMsg(spec, team) {
+  function startMsg(spec, team, p) {
     const c = cfgGet();
     const m = { t: 'start', spec: spec ? 1 : 0, map: c.map, mode: c.mode, team: team || null };
     if (c.map === 'station') m.st = stPack();   // 闸点损坏表 / 已拉下的闸 / 门是否已开
     if (c.map === 'yard') m.yd = ydOpen.slice(); // 货厢两扇滑门是开是关
+    /* 断线重连：主机把这个人此刻的位置/朝向/血量/护甲/手上武器一起带回去。
+       不带这一包，客户端只能按"新进场"从出生点满血拿手枪开始——等于重连就白送一次重生。 */
+    if (p) {
+      m.rsp = {
+        x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2),
+        yw: +p.yaw.toFixed(3), pt: +p.pitch.toFixed(3),
+        hp: Math.max(0, Math.round(p.hp)), ar: Math.max(0, Math.round(p.armor)), hl: p.helmet ? 1 : 0,
+        we: p.weapon, sl: p.slots, mg: p.mag, rs: p.reserve
+      };
+    }
     return m;
   }
 
@@ -10659,6 +10670,504 @@ window.SFX_DATA = {
     return ids.length;
   }
 
+  /* ---------- 机器人补位（会走位、会对枪，固定困难档） ----------
+     和站桩 bot 的差别只有两处：每 tick 由 aiTick() 往 p.input 里写方向、并直接调 hostFire 开火。
+     移动/碰撞/重力/楼梯、扣血/爆头/计分、3 秒复活、快照同步、军备竞赛升枪全部复用玩家那条链路，
+     所以对客户端来说它就是一个真人：会转身、会侧移、会拉开距离、会蹲下点射，只是枪法固定在困难档。 */
+  const AI_ID_BASE = 9000;        // AI 机器人 id 段（站桩 bot 用 7000 段，训练靶 900/901）
+  let aiIdSeq = 0;
+  const AI_SKILL = {
+    seeRange: 34,      // 视野：超过这个距离不主动索敌
+    fireRange: 28,     // 开火距离上限
+    near: 6.5,         // 比这还近就后撤拉开
+    far: 17,           // 比这还远就压上去
+    reactMs: 165,      // 看见敌人到开第一枪的反应时间
+    scanMs: 110,       // 索敌/视线重扫间隔
+    aimErr: 0.013,     // 每发准心的随机抖动（弧度，约 0.75°）
+    turnRate: 9,       // 转身速度（rad/s）
+    strafeMs: 620,     // 一次侧移持续多久
+    stuckMs: 750,      // 这么久挪不动就判定卡墙
+    detourMs: 850,     // 卡墙后绕行多久
+    planMs: 700        // 路线重算间隔（目标挪超过 3 米也会立刻重算）
+  };
+
+  function aiBotCount() {
+    let n = 0;
+    G.players.forEach(function (p) { if (p.ai) n++; });
+    return n;
+  }
+
+  function aiReset(p) {
+    p.aiTarget = 0; p.aiVis = false; p.aiSeeAt = 0; p.aiScanAt = 0;
+    p.aiBurst = 0; p.aiBurstMax = 4 + Math.floor(Math.random() * 4);
+    p.aiPauseUntil = 0; p.aiStrafeAt = 0; p.aiStrafeSign = 1;
+    p.aiCrouchUntil = 0; p.aiCrouchDecideAt = 0;
+    p.aiPosAt = 0; p.aiPosX = p.x; p.aiPosZ = p.z;
+    p.aiDetourUntil = 0; p.aiDetourSign = 1;
+    p.aiWander = null; p.aiWanderUntil = 0;
+    p.aiPath = null; p.aiPathI = 0; p.aiPathAt = 0; p.aiPathGoal = null; p.aiPathHard = 0;
+    p.aiLeverAt = 0; p.aiLeverIdx = -1; p.aiLeverGiveAt = 0;
+    p.aiStuckAt = 0; p.aiSlideUntil = 0; p.aiSlideSign = 1;
+  }
+
+  // 机器人出生装备：CT 拿 M4A1、T 拿 AK-47，各自满弹满备弹（军备竞赛的枪由 ggEquip 决定，这里不插手）
+  function aiEquip(p) {
+    if (isGG()) return;
+    const rid = (p.team === 'CT') ? 'm4a1' : 'ak47';
+    const wi = WI[rid];
+    if (wi == null || !WEAPONS[wi]) return;
+    const w = WEAPONS[wi];
+    p.slots[1] = rid;
+    p.mag[rid] = w.magSize;
+    p.reserve[rid] = w.maxReserve;
+    p.weapon = wi;
+    p.reloading = false;
+    p.nextShot = 0;
+    p.aiBurst = 0;
+    p.aiPauseUntil = 0;
+  }
+
+  // 房主点「加一个机器人」：会走位、会对枪的那一种
+  function hostAddAiBot() {
+    if (!G.isHost) { setStatus('hostStatus', '只有房主可以添加机器人。', 'err'); return null; }
+    if (G.started) { setStatus('hostStatus', '对局已经开始了，等回到房间再加机器人。', 'err'); return null; }
+    if (botCount() >= BOT_LIMIT) { setStatus('hostStatus', '机器人最多补满 10 个战斗位。', 'err'); return null; }
+    const nt = G.room.T.filter(Boolean).length, nc = G.room.CT.filter(Boolean).length;
+    let kind = (nt <= nc) ? 'T' : 'CT';
+    let idx = roomFreeIdx(kind);
+    if (idx < 0) { kind = (kind === 'T') ? 'CT' : 'T'; idx = roomFreeIdx(kind); }
+    if (idx < 0) { setStatus('hostStatus', 'T / CT 位都坐满了，没有位置给机器人。', 'err'); return null; }
+
+    aiIdSeq++;
+    const id = AI_ID_BASE + aiIdSeq, nm = 'AI-' + aiIdSeq;
+    const p = createPlayer(id, nm, kind);
+    p.isBot = true; p.ai = true;
+    p.inPlay = false; p.spec = false;
+    const s = spawnPos(kind);
+    p.x = s.x; p.y = s.y || 0; p.z = s.z;
+    p.hasSmooth = false;
+    aiReset(p);
+    G.players.set(id, p);
+    roomSet(kind, idx, id, nm, true);
+    broadcast({ t: 'join', id: id, name: nm, team: kind, kills: 0, deaths: 0 });
+    addFeed(esc(nm) + ' 补位进入房间');
+    broadcastRoom();
+    setStatus('hostStatus', nm + ' 已补位 · 会走位、会对枪（困难档），重生规则与玩家一致', 'ok');
+    return p;
+  }
+
+  // 能不能看见 q：从自己的眼睛朝对方的头 / 胸 / 腰腹各打一条直线，任意一条第一个打中的是 q 就算「看见」
+  // （用直线不打抛物线：判断视线不该被弹道下坠二次干扰；三点采样避免只瞄胸口时被矮墙误挡）
+  function aiSees(p, q, dist) {
+    if (dist > AI_SKILL.seeRange) return false;
+    const ey = p.y + eyeOffset(p);
+    const qh = playerHeight(q);
+    const dx = q.x - p.x, dz = q.z - p.z;
+    const flat = Math.max(0.2, Math.hypot(dx, dz));
+    const yaw = Math.atan2(-dx, -dz);
+    const pts = [0.86, 0.60, 0.26];
+    for (let i = 0; i < pts.length; i++) {
+      const ty = q.y + qh * pts[i];
+      const dir = dirFrom(yaw, Math.atan2(ty - ey, flat));
+      const r = traceShotStraight(p, p.x, ey, p.z, dir, Math.hypot(flat, ty - ey) + 0.6, 0);
+      if (r.player === q) return true;
+    }
+    return false;
+  }
+
+  // 每 scanMs 一次：优先选「看得见的人里最近的」，都看不见就记下最近的人去追
+  function aiScan(p, now) {
+    let best = 0, bestD = 1e9, vis = 0, visD = 1e9;
+    G.players.forEach(function (q) {
+      if (q === p || q.dead || !q.inPlay || q.spec || q.team === p.team) return;
+      const d = Math.hypot(q.x - p.x, q.z - p.z);
+      if (d < bestD) { bestD = d; best = q.id; }
+      if (d <= AI_SKILL.seeRange && aiSees(p, q, d)) { if (d < visD) { visD = d; vis = q.id; } }
+    });
+    const prev = p.aiTarget;
+    p.aiTarget = vis || best;
+    p.aiVis = !!vis;
+    if (vis && (prev !== vis || !p.aiSeeAt)) p.aiSeeAt = now;   // 刚看见 → 反应时间从这一刻算
+    if (!vis) p.aiSeeAt = 0;
+  }
+
+  // 转身瞄准（带角速度上限，像人一样不是瞬间甩过去）
+  function aiAim(p, q) {
+    const ey = p.y + eyeOffset(p);
+    const dx = q.x - p.x, dz = q.z - p.z;
+    const flat = Math.max(0.4, Math.hypot(dx, dz));
+    const ty = q.y + playerHeight(q) * 0.62;
+    const yaw = Math.atan2(-dx, -dz);
+    const pitch = clamp(Math.atan2(ty - ey, flat), -1.1, 1.1);
+    let d = yaw - p.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    const k = Math.min(1, AI_SKILL.turnRate * TICK);
+    p.yaw += d * k;
+    p.pitch += (pitch - p.pitch) * k;
+  }
+
+  /* 卡墙检测：每 stuckMs 看一次这期间挪了多远，几乎没动就朝一侧斜着走 detourMs。
+     没有寻路网格，靠这一招在墙角/门框上脱身，实测几张图都能自己绕出来。 */
+  function aiMoveGuard(p, now) {
+    if (!p.aiPosAt) { p.aiPosAt = now; p.aiPosX = p.x; p.aiPosZ = p.z; }
+    if (now - p.aiPosAt >= AI_SKILL.stuckMs) {
+      const moved = Math.hypot(p.x - p.aiPosX, p.z - p.aiPosZ);
+      if (moved < 0.4) { p.aiDetourUntil = now + AI_SKILL.detourMs; p.aiDetourSign = Math.random() < 0.5 ? -1 : 1; }
+      p.aiPosAt = now; p.aiPosX = p.x; p.aiPosZ = p.z;
+    }
+    return now < (p.aiDetourUntil || 0) ? p.aiDetourSign : 0;
+  }
+
+  function aiArea() {
+    const m = cfgGet().map;
+    if (m === 'station') return 42;
+    if (m === 'yard') return 22;
+    if (m === 'motel') return 17;
+    return 28;
+  }
+
+  /* ============ 简易网格导航（只给 AI 用，玩家物理完全不动） ============
+     1 米一格的占据栅格 + 8 邻域 BFS，最后用「这两点能不能直连」把锯齿拉直。
+     能不能站人沿用物理口径：比跨步台阶矮的算能踩过去，只在头顶的（门楣、横梁）不算挡路。
+     换图后 colliders 变了会自动重建。 */
+  const NAV_CELL = 1.0, NAV_HALF = 50;      // 空间站可行走地板到 ±47.9、闸点在 46.8，网格要盖得住
+  const NAV_N = Math.round((NAV_HALF * 2) / NAV_CELL);
+  const NAV_NEAR = 0.36;              // 判定时把格子向外扩一点，近似人体半径
+  let navBlock = null, navKey = '';
+  let navPrev = null, navSeen = null, navQueue = null;   // BFS 复用的缓冲，避免每次规划都新分配
+
+  function navBlockedAt(x, z) {
+    for (let i = 0; i < colliders.length; i++) {
+      const b = colliders[i];
+      if (b.off) continue;
+      if (b.max[1] <= STEPH) continue;        // 矮到能直接跨上去
+      if (b.min[1] >= PH * 0.9) continue;     // 只在头顶，不挡人
+      if (x + NAV_NEAR < b.min[0] || x - NAV_NEAR > b.max[0]) continue;
+      if (z + NAV_NEAR < b.min[2] || z - NAV_NEAR > b.max[2]) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function navBuild() {
+    const c0 = colliders[0];
+    let offN = 0;             // 气闸/滑门滑开时 collider 会置 off，网格必须跟着重建，否则 AI 还当门关着
+    for (let i = 0; i < colliders.length; i++) if (colliders[i].off) offN++;
+    const key = cfgGet().map + '|' + colliders.length + '|' + offN + '|' + (c0 ? c0.min.join(',') + '/' + c0.max.join(',') : '');
+    if (navBlock && navKey === key) return;
+    navKey = key;
+    navBlock = new Uint8Array(NAV_N * NAV_N);
+    for (let iz = 0; iz < NAV_N; iz++) {
+      for (let ix = 0; ix < NAV_N; ix++) {
+        const x = -NAV_HALF + (ix + 0.5) * NAV_CELL, z = -NAV_HALF + (iz + 0.5) * NAV_CELL;
+        navBlock[iz * NAV_N + ix] = navBlockedAt(x, z) ? 1 : 0;
+      }
+    }
+  }
+
+  function navCell(v) { return Math.max(0, Math.min(NAV_N - 1, Math.floor((v + NAV_HALF) / NAV_CELL))); }
+  function navCenter(i) { return -NAV_HALF + (i + 0.5) * NAV_CELL; }
+
+  // 目标格被占（站在箱子顶、货台上）时退到附近最近的一个空网格
+  function navFreeNear(ix, iz) {
+    if (!navBlock[iz * NAV_N + ix]) return [ix, iz];
+    for (let r = 1; r <= 5; r++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
+          const x = ix + dx, z = iz + dz;
+          if (x < 0 || z < 0 || x >= NAV_N || z >= NAV_N) continue;
+          if (!navBlock[z * NAV_N + x]) return [x, z];
+        }
+      }
+    }
+    return null;
+  }
+
+  function navWalkable(x0, z0, x1, z1) {
+    const d = Math.hypot(x1 - x0, z1 - z0);
+    const n = Math.max(1, Math.ceil(d / 0.4));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      if (navBlockedAt(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t)) return false;
+    }
+    return true;
+  }
+
+  // (sx,sz) → (tx,tz) 的折线；走不通返回 null（调用方退回「直走 + 卡墙绕行」）
+  function navRoute(sx, sz, tx, tz) {
+    navBuild();
+    const s = navFreeNear(navCell(sx), navCell(sz));
+    const t = navFreeNear(navCell(tx), navCell(tz));
+    if (!s || !t) return null;
+    const N2 = NAV_N * NAV_N;
+    const start = s[1] * NAV_N + s[0], goal = t[1] * NAV_N + t[0];
+    if (start === goal) return [{ x: tx, z: tz }];
+    if (!navPrev) {
+      navPrev = new Int32Array(N2); navSeen = new Uint8Array(N2); navQueue = new Int32Array(N2);
+    }
+    navPrev.fill(-1); navSeen.fill(0);
+    const prev = navPrev, seen = navSeen, q = navQueue;
+    let qh = 0, qt = 0, found = false;
+    q[qt++] = start; seen[start] = 1;
+    const DX = [1, -1, 0, 0, 1, 1, -1, -1], DZ = [0, 0, 1, -1, 1, -1, 1, -1];
+    while (qh < qt) {
+      const cur = q[qh++];
+      if (cur === goal) { found = true; break; }
+      const cx = cur % NAV_N, cz = (cur / NAV_N) | 0;
+      for (let k = 0; k < 8; k++) {
+        const nx = cx + DX[k], nz = cz + DZ[k];
+        if (nx < 0 || nz < 0 || nx >= NAV_N || nz >= NAV_N) continue;
+        const ni = nz * NAV_N + nx;
+        if (seen[ni] || navBlock[ni]) continue;
+        if (k >= 4 && (navBlock[cz * NAV_N + nx] || navBlock[nz * NAV_N + cx])) continue;   // 别贴着墙角斜穿
+        seen[ni] = 1; prev[ni] = cur; q[qt++] = ni;
+      }
+    }
+    if (!found) return null;
+    const raw = [];
+    let c = goal;
+    while (c !== start && c >= 0) { raw.push({ x: navCenter(c % NAV_N), z: navCenter((c / NAV_N) | 0) }); c = prev[c]; }
+    raw.reverse();
+    raw.push({ x: tx, z: tz });
+    // 拉直：从当前点往前找「能一条直线走通」的最远路点，把中间的锯齿全跳掉
+    const out = [];
+    let px = sx, pz = sz, i = 0;
+    while (i < raw.length) {
+      let j = raw.length - 1;
+      for (; j > i; j--) if (navWalkable(px, pz, raw[j].x, raw[j].z)) break;
+      out.push(raw[j]); px = raw[j].x; pz = raw[j].z; i = j + 1;
+    }
+    return out;
+  }
+
+  // 该重算路线了？路走完了、目标挪了 3 米以上、或者卡了太久（planMs×3）就重算
+  function aiPlan(p, tx, tz, now) {
+    const g = p.aiPathGoal;
+    const alive = !!p.aiPath && p.aiPathI < p.aiPath.length;
+    const moved = !g || Math.hypot(g.x - tx, g.z - tz) > 3;
+    const expired = !p.aiPathHard || now >= p.aiPathHard;
+    if (alive && !moved && !expired) return;
+    p.aiPathAt = now + AI_SKILL.planMs;
+    p.aiPathHard = now + AI_SKILL.planMs * 3;
+    p.aiPathGoal = { x: tx, z: tz };
+    p.aiPath = navRoute(p.x, p.z, tx, tz);
+    p.aiPathI = 0;
+  }
+
+  // 沿路线走一步：转向当前路点并前进；路线走完返回 false
+  function aiWalk(p) {
+    if (!p.aiPath || p.aiPathI >= p.aiPath.length) return false;
+    const pt = p.aiPath[p.aiPathI];
+    const dx = pt.x - p.x, dz = pt.z - p.z;
+    if (Math.hypot(dx, dz) < 0.75) { p.aiPathI++; return p.aiPathI < p.aiPath.length; }
+    let d = Math.atan2(-dx, -dz) - p.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    p.yaw += d * Math.min(1, AI_SKILL.turnRate * TICK);
+    p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+    p.input.f = 1;
+    return true;
+  }
+
+  // 空间站开局八道气闸是关着的：AI 和真人一样先去拉闸点，闸全开后才进中央区对枪
+  function stAiLever(p, now) {
+    if (cfgGet().map !== 'station' || !ST_LEVERS.length || stOpen) return false;
+    const here = leverUnder(p);
+    if (here >= 0 && !stBroken[here] && !stOn[here]) { stPullLever(here, true); return true; }
+    // 选闸点 800ms 才重挑一次；但走路必须每帧都跑，否则一秒钟只走两帧就成原地蹭了
+    let best = (typeof p.aiLeverIdx === 'number') ? p.aiLeverIdx : -1;
+    if (now >= (p.aiLeverAt || 0) || best < 0 || best >= ST_LEVERS.length ||
+        stBroken[best] || stOn[best]) {
+      p.aiLeverAt = now + 800;
+      best = -1;
+      let bd = 1e9;
+      for (let k = 0; k < ST_LEVERS.length; k++) {
+        if (stBroken[k] || stOn[k]) continue;
+        const d = Math.hypot(ST_LEVERS[k].sx - p.x, ST_LEVERS[k].sz - p.z);
+        if (d < bd) { bd = d; best = k; }
+      }
+      p.aiLeverIdx = best;
+    }
+    if (best < 0) return false;                         // 能拉的都拉完了还开不了：交回正常作战
+    const L = ST_LEVERS[best], inp = p.input;
+    if (now < (p.aiLeverGiveAt || 0)) return false;     // 刚判定过「到闸点没路」，别反复重算 BFS
+    aiPlan(p, L.sx, L.sz, now);
+    if (!p.aiPath || !p.aiPath.length) {
+      // 到闸点根本没路：说明自己被困在一个还没开门的气闸舱里（大厅内重生就会这样），
+      // 只能像真人一样等外面把闸拉了；原地顶墙只会抖，退回去正常作战/巡逻，4 秒再试一次。
+      p.aiLeverIdx = -1; p.aiLeverGiveAt = now + 4000;
+      return false;
+    }
+    if (aiWalk(p)) return true;                         // 有路线就沿路线跑到闸点前
+    let d = Math.atan2(-(L.sx - p.x), -(L.sz - p.z)) - p.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    p.yaw += d * Math.min(1, AI_SKILL.turnRate * TICK);
+    p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+    inp.f = 1;
+    const g = aiMoveGuard(p, now);
+    if (g) { if (g > 0) inp.r = 1; else inp.l = 1; }
+    return true;
+  }
+
+  function aiReload(p, now) {
+    const w = WEAPONS[p.weapon];
+    if (!w || w.melee || p.reloading) return;
+    const need = w.magSize - (p.mag[w.id] || 0);
+    const have = p.reserve[w.id] || 0;
+    if (have <= 0) {
+      // 步枪彻底打空：换手枪接着打（真人也会这么干）
+      const pi = WI.usp;
+      if (pi != null && p.slots[2] === 'usp') { p.weapon = pi; p.nextShot = 0; p.aiBurst = 0; }
+      return;
+    }
+    p.reloading = true;
+    p.reloadNeed = Math.min(need, have);
+    p.reloadDur = w.reload;
+    p.reloadEnd = now + w.reload * 1000;
+    p.aiBurst = 0;
+  }
+
+  // 开火：反应时间 + 准心对上 + 点射节奏 + 弹药 四个闸门都过才扣扳机
+  function aiShoot(p, q, dist, now) {
+    if (!p.aiSeeAt) return;
+    if (now - p.aiSeeAt < AI_SKILL.reactMs) return;
+    if (dist > AI_SKILL.fireRange) return;
+    const w = WEAPONS[p.weapon];
+    if (!w || w.melee) return;
+    const ey = p.y + eyeOffset(p);
+    const dx = q.x - p.x, dz = q.z - p.z;
+    const flat = Math.max(0.4, Math.hypot(dx, dz));
+    const wantYaw = Math.atan2(-dx, -dz);
+    const wantPitch = Math.atan2((q.y + playerHeight(q) * 0.62) - ey, flat);
+    let dy = wantYaw - p.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    if (Math.abs(dy) > 0.06 || Math.abs(wantPitch - p.pitch) > 0.06) return;   // 还没转到位
+    if (now < (p.aiPauseUntil || 0)) return;                                    // 点射之间的停顿
+    if ((p.aiBurst || 0) >= (p.aiBurstMax || 5)) {
+      p.aiBurst = 0;
+      p.aiBurstMax = 4 + Math.floor(Math.random() * 4);
+      p.aiPauseUntil = now + 150 + Math.random() * 130;
+      return;
+    }
+    const mag = p.mag[w.id] || 0;
+    if (mag <= 0) { aiReload(p, now); return; }
+    if (now < (p.nextShot || 0) - 6) return;                                    // 射速冷却
+    p.mag[w.id] = mag - 1;
+    p.aiBurst = (p.aiBurst || 0) + 1;
+    const e = AI_SKILL.aimErr;
+    hostFire(p, p.yaw + (Math.random() - 0.5) * 2 * e, p.pitch + (Math.random() - 0.5) * 2 * e, p.weapon, false);
+  }
+
+  // 看得见：按距离决定压上/后撤/侧移，中远距离蹲下点射
+  function aiFight(p, q, dist, now) {
+    const inp = p.input;
+    aiAim(p, q);
+    const g = aiMoveGuard(p, now);
+    if (dist > AI_SKILL.far) {
+      inp.f = 1;
+      if (g) { if (g > 0) inp.r = 1; else inp.l = 1; }
+    } else if (dist < AI_SKILL.near) {
+      inp.b = 1;
+      if (g) { if (g > 0) inp.l = 1; else inp.r = 1; }
+    } else {
+      if (!p.aiStrafeAt || now >= p.aiStrafeAt) {
+        p.aiStrafeAt = now + AI_SKILL.strafeMs;
+        p.aiStrafeSign = Math.random() < 0.5 ? -1 : 1;
+      }
+      if (p.aiStrafeSign > 0) inp.r = 1; else inp.l = 1;
+    }
+    if (!p.aiCrouchDecideAt || now >= p.aiCrouchDecideAt) {
+      p.aiCrouchDecideAt = now + 1400;
+      p.aiCrouchUntil = (dist > 13 && Math.random() < 0.45) ? now + 900 : 0;
+    }
+    if (now < (p.aiCrouchUntil || 0)) inp.crouch = 1;
+    aiShoot(p, q, dist, now);
+  }
+
+  // 看不见：让网格导航带路压上去（绕开墙和货堆），实在规划不出路线才退回直走 + 撞墙斜绕
+  function aiChase(p, q, now) {
+    const inp = p.input;
+    aiPlan(p, q.x, q.z, now);
+    if (aiWalk(p)) return;                     // 有路线就沿路线走
+    aiAim(p, q);
+    inp.f = 1;
+    const g = aiMoveGuard(p, now);
+    if (g) { if (g > 0) inp.r = 1; else inp.l = 1; }
+  }
+
+  // 场上一个人都没有（单机打靶）：在场地里慢慢巡逻，不站着不动
+  function aiWander(p, now) {
+    const inp = p.input;
+    const c = aiArea();
+    if (!p.aiWander || now >= (p.aiWanderUntil || 0) ||
+        Math.hypot(p.aiWander.x - p.x, p.aiWander.z - p.z) < 1.5) {
+      const a = Math.random() * Math.PI * 2, r = 4 + Math.random() * 12;
+      p.aiWander = { x: clamp(p.x + Math.cos(a) * r, -c, c), z: clamp(p.z + Math.sin(a) * r, -c, c) };
+      p.aiWanderUntil = now + 5000;
+      p.aiPath = null; p.aiPathAt = 0;          // 换了巡逻点就重新规划
+    }
+    aiPlan(p, p.aiWander.x, p.aiWander.z, now);
+    if (aiWalk(p)) return;                      // 有路线就跟着路线走
+    const dx = p.aiWander.x - p.x, dz = p.aiWander.z - p.z;
+    let d = Math.atan2(-dx, -dz) - p.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    p.yaw += d * Math.min(1, AI_SKILL.turnRate * TICK);
+    p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+    inp.f = 1;
+    const g = aiMoveGuard(p, now);
+    if (g) { if (g > 0) inp.r = 1; else inp.l = 1; }
+  }
+
+  // 每 tick 的 AI 主循环：物理之前把这一帧的输入写好，剩下交给 stepPhysics / hostFire
+  // 通用防卡死：AI 有移动指令却几乎不动（顶着门框、柱脚、舱壁），就沿墙侧向滑一小段，
+  // 并把走不动的路线作废重算。没有这个，任何一张图的走廊拐角都可能把它黏住。
+  function aiUnstick(p, now) {
+    const inp = p.input;
+    if (!inp) return;
+    if (now < (p.aiSlideUntil || 0)) {                 // 正在侧滑：保留前进，同时贴墙侧移
+      inp.f = 1;
+      if (p.aiSlideSign > 0) { inp.r = 1; inp.l = 0; } else { inp.l = 1; inp.r = 0; }
+      return;
+    }
+    if (!(inp.f || inp.b || inp.l || inp.r)) { p.aiStuckAt = 0; return; }
+    if (!p.aiStuckAt) { p.aiStuckAt = now; p.aiPosX = p.x; p.aiPosZ = p.z; return; }
+    if (now - p.aiStuckAt < 1000) return;
+    const moved = Math.hypot(p.x - p.aiPosX, p.z - p.aiPosZ);
+    p.aiStuckAt = now; p.aiPosX = p.x; p.aiPosZ = p.z;
+    if (moved > 0.6) return;                           // 1 秒走了 0.6 米以上，没卡
+    p.aiSlideUntil = now + 650;
+    p.aiSlideSign = (Math.random() < 0.5) ? 1 : -1;
+    p.aiPath = null; p.aiPathAt = 0; p.aiLeverIdx = -1; // 撞住了：路线与闸点选择都作废
+  }
+
+  function aiTick(p, now) {
+    if (!p.ai || p.dead || !p.inPlay || p.spec) return;
+    const inp = p.input;
+    if (!inp) return;
+    inp.f = 0; inp.b = 0; inp.l = 0; inp.r = 0; inp.jump = 0; inp.crouch = 0; inp.walk = 0;
+    if (p.reloading) return;                        // 换弹时站住不动
+    const w = WEAPONS[p.weapon];
+    if (!w || w.melee) aiEquip(p);
+    if (!p.aiScanAt || now >= p.aiScanAt) { p.aiScanAt = now + AI_SKILL.scanMs; aiScan(p, now); }
+    const q = p.aiTarget ? G.players.get(p.aiTarget) : null;
+    if (!q || q.dead || !q.inPlay || q.spec || q.team === p.team) {
+      p.aiTarget = 0; p.aiVis = false; p.aiSeeAt = 0;
+      aiWander(p, now);
+      aiUnstick(p, now);
+      return;
+    }
+    const dist = Math.hypot(q.x - p.x, q.z - p.z);
+    // 空间站气闸没开：看得见人就先打，看不见就先去拉闸
+    if (!p.aiVis && stAiLever(p, now)) { aiUnstick(p, now); return; }
+    if (p.aiVis) aiFight(p, q, dist, now); else aiChase(p, q, now);
+    aiUnstick(p, now);
+  }
+
   // 房间卡片里的机器人操作条：挂在「开始对局」按钮上方，只有房主看得见
   function botBarBox() {
     let el = document.getElementById('botBar');
@@ -10680,17 +11189,17 @@ window.SFX_DATA = {
     if (!box) return;
     if (!G.isHost) { box.style.display = 'none'; return; }
     box.style.display = '';
-    const n = botCount();
     let h = '<div style="flex:1 1 100%;font-size:12px;line-height:1.5;color:#d6c482;letter-spacing:.4px;">'
-      + '补位机器人：站桩不动、不开火，被击杀后和玩家一样 3 秒复活</div>';
-    h += '<button class="btn mini" type="button" data-act="add">+ 机器人补位</button>';
-    h += '<button class="btn mini ghost" type="button" data-act="clear"' + (n ? '' : ' disabled') + '>撤掉全部' + (n ? '（' + n + '）' : '') + '</button>';
+      + 'bot 补位：站桩不动、不开火，被击杀后和玩家一样 3 秒复活<br>'
+      + '机器人补位：会走位、会对枪（困难档），重生规则与玩家一致</div>';
+    h += '<button class="btn mini" type="button" data-act="add">+ bot补位</button>';
+    h += '<button class="btn mini" type="button" data-act="ai">+ 机器人补位</button>';
     box.innerHTML = h;
     Array.prototype.forEach.call(box.querySelectorAll('button'), function (b) {
       b.onclick = function () {
         const act = b.getAttribute('data-act');
         if (act === 'add') hostAddBot();
-        else hostClearBots();
+        else if (act === 'ai') hostAddAiBot();
         renderLobby();
       };
     });
@@ -10963,6 +11472,9 @@ window.SFX_DATA = {
       }
     }
     p.netGone = 0;                 // 撤销「掉线保留」标记
+    // 掉线前本来就在场上：座位、坐标、血量都还在，直接把 inPlay 恢复回去，
+    // 下面这条 start 会把当前位置一并下发，客户端原地接管（不重生、不回出生点）
+    if (p.wasInPlay && G.started && !p.spec) p.inPlay = true;
     conn.pid = p.id;
     conn.lastAt = performance.now();
     try {
@@ -10972,7 +11484,7 @@ window.SFX_DATA = {
         room: roomPayload(), re: 1
       });
     } catch (e) { }
-    if (G.started && p.inPlay) sendToPid(p.id, startMsg(p.spec ? 1 : 0, p.team));
+    if (G.started && p.inPlay) sendToPid(p.id, startMsg(p.spec ? 1 : 0, p.team, p));
     broadcastRoom();
     addFeed(esc(p.name) + ' 重新连上了');
   }
@@ -11762,6 +12274,7 @@ window.SFX_DATA = {
         }
         return;
       }
+      if (p.ai) aiTick(p, now);              // AI 先写好这一帧的移动/瞄准/开火
       stepPhysics(p, TICK);
     });
 
@@ -12189,10 +12702,11 @@ window.SFX_DATA = {
         if (msg.team === 'T' || msg.team === 'CT') local.team = msg.team;
       }
       // 中途加入的人：G.started 会被大厅同步成 true，不能再拿它判断"是否已经进过场"
-      if (G.mode !== 'playing') { startGame(false); resetPickups(); return; }
+      if (G.mode !== 'playing') { startGame(false); resetPickups(); applyRejoinState(msg); return; }
       // 已经在打：从观战切回场上；万一场景建错了图，顺手重建
       if (msg.map && G.worldMap !== msg.map) rebuildInPlace();
       localSetSpectate(false);
+      applyRejoinState(msg);
       return;
     }
 
@@ -12737,7 +13251,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.23';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.24';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -15574,6 +16088,7 @@ window.SFX_DATA = {
       const p = G.players.get(c.pid);
       const keep = !!(p && !byebye && !c.kicked && G.started);
       if (keep) {
+        p.wasInPlay = !!p.inPlay;      // 记下掉线前是否在场上：重连接管时据此原地恢复
         p.netGone = performance.now();
         p.inPlay = false;
         p.spec = false;
@@ -15755,6 +16270,35 @@ window.SFX_DATA = {
     if (Net.peer) { try { Net.peer.destroy(); } catch (e) { } Net.peer = null; }
     Net.dropAt = 0;                 // 清掉 1.2 秒去重，本次要立刻重试
     onClientDrop();
+  }
+
+  /* 断线重连回来：主机把断线前那一刻的状态一起发下来了（'start' 里的 rsp），
+     这里直接套到自己身上——位置、朝向、血量、护甲、手上的枪和弹匣都接回原样，
+     而不是从出生点满血拿手枪重新开始。 */
+  function applyRejoinState(m) {
+    const r = m && m.rsp;
+    if (!r || !local) return false;
+    if (typeof r.x === 'number') local.x = r.x;
+    if (typeof r.y === 'number') local.y = r.y;
+    if (typeof r.z === 'number') local.z = r.z;
+    if (typeof r.yw === 'number') local.yaw = r.yw;
+    if (typeof r.pt === 'number') local.pitch = r.pt;
+    local.vx = 0; local.vy = 0; local.vz = 0;
+    if (typeof r.hp === 'number') local.hp = r.hp;
+    if (typeof r.ar === 'number') local.armor = r.ar;
+    if (typeof r.hl === 'number') local.helmet = !!r.hl;
+    if (r.sl) local.slots = r.sl;
+    if (r.mg) local.mag = r.mg;
+    if (r.rs) local.reserve = r.rs;
+    if (typeof r.we === 'number' && WEAPONS[r.we]) local.weapon = r.we;
+    local.dead = false; local.deadAt = 0;
+    local.reloading = false;
+    local.syaw = local.yaw; local.spitch = local.pitch;
+    local.sx = local.x; local.sy = local.y; local.sz = local.z;
+    if (local.mesh) local.mesh.position.set(local.x, local.y, local.z);
+    hideDeathScreen();
+    try { updateViewModel(); } catch (e) { }
+    return true;
   }
 
   function showClientWaiting() {
