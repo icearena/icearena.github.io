@@ -10702,10 +10702,12 @@ window.SFX_DATA = {
     rifle: { near: 4.5, far: 23, fire: 29, react: 165, err: 0.013, bMin: 3, bMax: 5, pause: 175, crouch: 0.40, hold: false, rush: false },
     sniper: { near: 8.0, far: 40, fire: 44, react: 300, err: 0.008, bMin: 1, bMax: 1, pause: 520, crouch: 0.60, hold: true, rush: false },
     shotgun: { near: 1.8, far: 6.5, fire: 9, react: 150, err: 0.030, bMin: 1, bMax: 2, pause: 230, crouch: 0.05, hold: false, rush: true },
-    mg: { near: 4.0, far: 19, fire: 25, react: 205, err: 0.019, bMin: 6, bMax: 11, pause: 190, crouch: 0.55, hold: false, rush: false }
+    mg: { near: 4.0, far: 19, fire: 25, react: 205, err: 0.019, bMin: 6, bMax: 11, pause: 190, crouch: 0.55, hold: false, rush: false },
+    knife: { near: 0, far: 1.9, fire: 2.2, react: 130, err: 0, bMin: 1, bMax: 1, pause: 260, crouch: 0, hold: false, rush: true, melee: true },
   };
   function aiGun(w) {
     const id = (w && w.id) || '';
+    if (w && w.melee) return AI_GUN.knife;      // 小刀：没有射程，只有『贴上去砍』
     if (id === 'awp' || id === 'scout' || id === 'g3sg1' || id === 'sg550') return AI_GUN.sniper;
     if (id === 'm3' || id === 'xm1014') return AI_GUN.shotgun;
     if (id === 'm249' || id === 'negev') return AI_GUN.mg;
@@ -11150,10 +11152,45 @@ window.SFX_DATA = {
   // 开火：反应时间 + 准心对上 + 点射节奏 + 弹药 四个闸门都过才扣扳机。
   // 节奏全部按手里的枪来：狙击一发一停、机枪长点、手枪短点、霰弹贴近就喷，
   // 移动中与站定/蹲下的抖动也不一样（站定最准，跑动最飘）。
+  // 小刀（以及任何近战武器）：贴到 2m 内、朝向大致对准就出刀。
+  // 真人出刀是「先按准星做一次直线判定，再试准星周围一小片扇形，最后只结算一次」，
+  // AI 在主机侧跑，直接照这个顺序来，保证刀和真人是同一套判定、同一份伤害。
+  function aiMelee(p, q, dist, now) {
+    const wi = WI.knife, w = WEAPONS[wi];
+    if (!w) return;
+    if (now < (p.nextShot || 0)) return;                  // 与射击共用冷却，不能连点刷伤害
+    if (dist > w.range * 0.95) return;                    // 够不到：压上去是 aiFight 的事
+    const ey = p.y + eyeOffset(p);
+    const flat = Math.max(0.4, Math.hypot(q.x - p.x, q.z - p.z));
+    const wantYaw = Math.atan2(-(q.x - p.x), -(q.z - p.z));
+    const wantPitch = Math.atan2((q.y + playerHeight(q) * 0.62) - ey, flat);
+    let dy = wantYaw - p.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    if (Math.abs(dy) > 0.3 || Math.abs(wantPitch - p.pitch) > 0.35) return;   // 先转到大致对着人
+    p.nextShot = now + 60000 / w.rpm;
+    const dir = dirFrom(p.yaw, p.pitch);
+    let mres = traceShot(p, p.x, ey, p.z, dir, w.range, 0);
+    if (!mres.player) {
+      const offs = [[0.11, 0], [-0.11, 0], [0, 0.10], [0, -0.10], [0.08, 0.08], [-0.08, -0.08]];
+      for (let oi = 0; oi < offs.length; oi++) {
+        const d2 = dirFrom(p.yaw + offs[oi][0], clamp(p.pitch + offs[oi][1], -1.5, 1.5));
+        const r2 = traceShot(p, p.x, ey, p.z, d2, w.range, 0);
+        if (r2.player) { mres = r2; break; }
+      }
+    }
+    const seq = (p.fireSeq = (p.fireSeq || 0) + 1);
+    const fr = hostFire(p, p.yaw, p.pitch, wi, true, seq, [p.x, ey, p.z], 1, 0);
+    if (mres.player && !(fr && fr.vid) && !mres.player.dead) {
+      applyDamage(p, mres.player, wi, mres.zone ? mres.zone.m : 1, !!mres.head,
+        mres.zone ? mres.zone.n : 'chest', 1);
+    }
+  }
   function aiShoot(p, q, dist, now) {
     if (!p.aiSeeAt) return;
     const w = WEAPONS[p.weapon];
-    if (!w || w.melee) return;
+    if (!w) return;
+    if (w.melee) { if (p.aiSeeAt) aiMelee(p, q, dist, now); return; }   // 刀：不射击，改成贴上去砍
     const g = aiGun(w);
     if (now - p.aiSeeAt < g.react) return;
     if (dist > g.fire) return;
@@ -11195,6 +11232,11 @@ window.SFX_DATA = {
     const inp = p.input;
     const g = aiGun(WEAPONS[p.weapon]);
     aiAim(p, q);
+    if (WEAPONS[p.weapon] && WEAPONS[p.weapon].melee) {
+      inp.f = dist > 1.3 ? 1 : 0;     // 持刀：一路贴上去，贴到 1.3m 停住挥砍，别把对方顶着推走
+      aiShoot(p, q, dist, now);
+      return;
+    }
     const s = aiMoveGuard(p, now);
     if (dist > g.far) {
       if (!aiPush(p, q, now)) {                       // 有路线就沿路线压上
@@ -13441,7 +13483,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.25';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.26';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
