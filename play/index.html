@@ -8974,8 +8974,10 @@ window.SFX_DATA = {
     return team === 'CT' ? Math.PI : 0;
   }
 
-  function respawnPlayer(p) {
-    const s = respawnPos(p.team, p);
+  function respawnPlayer(p, atMatchStart) {
+    // 团队死斗：回自己队伍的出生区（和开局同一套出生点）；只有军备竞赛用全图随机重生点。
+    // 开局进场（atMatchStart）一律走队伍出生点，人和机器人第一波出生位置一致。
+    const s = (atMatchStart || !isGG()) ? spawnPos(p.team) : respawnPos(p.team, p);
     p.x = s.x; p.y = s.y || 0; p.z = s.z;
     p.vx = p.vy = p.vz = 0;
     p.hp = MAX_HP;
@@ -9000,7 +9002,7 @@ window.SFX_DATA = {
     p.yaw = spawnYaw(p.team, s);
     p.pitch = 0;
     if (isGG()) ggEquip(p, true);     // 军备竞赛：复活后拿回自己那一级的枪
-    if (p.ai) { aiReset(p); aiEquip(p); }   // AI 机器人：清行为状态并重新发枪
+    if (p.ai) aiReset(p);             // AI 机器人：只清行为状态；枪和玩家同一套（手枪 + 刀，长枪靠地上捡）
 
     if (p.id === G.localId) {
       hideDeathScreen();
@@ -10442,7 +10444,7 @@ window.SFX_DATA = {
       return;
     }
     removePlayerMesh(p);
-    respawnPlayer(p);
+    respawnPlayer(p, true);
     addPlayerMesh(p);
     sendToPid(p.id, startMsg(0, p.team));
   }
@@ -10771,21 +10773,32 @@ window.SFX_DATA = {
     p.aiStuckAt = 0; p.aiSlideUntil = 0; p.aiSlideSign = 1;
   }
 
-  // 机器人出生装备：CT 拿 M4A1、T 拿 AK-47，各自满弹满备弹（军备竞赛的枪由 ggEquip 决定，这里不插手）
-  function aiEquip(p) {
-    if (isGG()) return;
-    const rid = (p.team === 'CT') ? 'm4a1' : 'ak47';
-    const wi = WI[rid];
-    if (wi == null || !WEAPONS[wi]) return;
-    const w = WEAPONS[wi];
-    p.slots[1] = rid;
-    p.mag[rid] = w.magSize;
-    p.reserve[rid] = w.maxReserve;
+  // 机器人选枪：和玩家同一套枪位规则（有主武器用主武器，其次手枪，最后刀）。
+  // 不再开局/复活白送 AK / M4：主武器只能像玩家一样从地上捡。
+  function aiPickWeapon(p) {
+    if (isGG()) return;                    // 军备竞赛的枪由等级（ggEquip）决定，这里不插手
+    const heldId = (WEAPONS[p.weapon] || {}).id || '';
+    const cand = [p.slots && p.slots[1], p.slots && p.slots[2]];
+    let want = 'knife';
+    for (let i = 0; i < cand.length; i++) {
+      const id = cand[i];
+      if (!id) continue;
+      const wi = WI[id];
+      if (wi == null || !WEAPONS[wi] || WEAPONS[wi].melee) continue;
+      if ((p.mag[id] || 0) + (p.reserve[id] || 0) <= 0) continue;   // 没子弹的枪不选
+      want = id; break;
+    }
+    if (want === heldId) return;
+    const wi = WI[want];
+    if (wi == null) return;
     p.weapon = wi;
-    p.reloading = false;
-    p.nextShot = 0;
-    p.aiBurst = 0;
-    p.aiPauseUntil = 0;
+    const now = performance.now();
+    p.reloading = false; p.reloadShell = false;
+    p.scoped = false; p.scopeLockUntil = 0;
+    p.bloom = 0; p.shotCount = 0; p.sgAt = 0; p.sgN = 0;
+    p.burstLeft = 0; p.burstNextAt = 0;
+    p.nextShot = now;
+    p.aiBurst = 0; p.aiPauseUntil = 0;
   }
 
   // 房主点「加一个机器人」：会走位、会对枪的那一种
@@ -11351,6 +11364,24 @@ window.SFX_DATA = {
     aiAim(p, q);
     p.aiPath = null; p.aiPathI = 0;
   }
+  // 没主武器（槽 1 为空）时，挑最近的、能走到的一把地面长枪当巡逻目标；没有就返回 null
+  function aiGunGoal(p) {
+    if (isGG() || !p.slots || p.slots[1]) return null;
+    let best = null, bd = 1e9;
+    for (let i = 0; i < G.pickups.length; i++) {
+      const it = G.pickups[i];
+      if (!it || !it.active || it.type !== 'weapon') continue;
+      const w = WEAPONS[WI[it.wid]];
+      if (!w || w.melee || w.slot !== 1) continue;
+      const d = Math.hypot(it.x - p.x, it.z - p.z);
+      if (d > 30 || d < 1.0) continue;       // 太远不绕路，已经踩到脚边就交给自动拾取
+      if (d < bd) { bd = d; best = it; }
+    }
+    if (!best) return null;
+    const route = navRoute(p.x, p.z, best.x, best.z);
+    if (!route || !route.length) return null;
+    return { pt: { x: best.x, z: best.z }, rt: route };
+  }
   // 没有明确目标（单机打靶 / 目标一时到不了）：在场里巡逻，但只挑「真的能走到」的点。
   // 隔着墙、隔着楼板的点会让 AI 顶着墙原地磨——那就是玩家说的「卡在房间里不出来」。
   function aiWander(p, now) {
@@ -11360,6 +11391,8 @@ window.SFX_DATA = {
       Math.hypot(p.aiWander.x - p.x, p.aiWander.z - p.z) < 1.5;
     if (need) {
       let pt = null, rt = null;
+      const pg = aiGunGoal(p);              // 手里没长枪：先去捡最近的地面长枪（和真人一样找枪）
+      if (pg) { pt = pg.pt; rt = pg.rt; }
       for (let k = 0; k < 6 && !pt; k++) {
         const a = Math.random() * Math.PI * 2, r = 6 + Math.random() * 14;
         const x = clamp(p.x + Math.cos(a) * r, -c, c), z = clamp(p.z + Math.sin(a) * r, -c, c);
@@ -11416,8 +11449,7 @@ window.SFX_DATA = {
     if (!inp) return;
     inp.f = 0; inp.b = 0; inp.l = 0; inp.r = 0; inp.jump = 0; inp.crouch = 0; inp.walk = 0;
     if (p.reloading) return;                        // 换弹时站住不动
-    const w = WEAPONS[p.weapon];
-    if (!w || w.melee) aiEquip(p);
+    aiPickWeapon(p);                                // 在主武器/手枪/刀之间按自己的枪位挑一把
     if (!p.aiScanAt || now >= p.aiScanAt) { p.aiScanAt = now + AI_SKILL.scanMs; aiScan(p, now); }
     const q = p.aiTarget ? G.players.get(p.aiTarget) : null;
     if (!q || q.dead || !q.inPlay || q.spec || q.team === p.team) {
@@ -11496,7 +11528,7 @@ window.SFX_DATA = {
       G.mode = 'lobby';
       G.spectate = false;
       $('hud').classList.add('hidden');
-      $('hud').classList.remove('spectating');
+      $('hud').classList.remove('spectating'); syncSpecBtns();
       if ($('touchui')) $('touchui').classList.add('hidden');
       Snd.ambient(false);
       lastFrameT = 0; acc = 0;
@@ -11674,6 +11706,17 @@ window.SFX_DATA = {
     if (!el || !G.spectate) return;
     const t = G.players.get(G.specId);
     el.textContent = t ? t.name : '—';
+  }
+
+  /* 手机上没有 A / D 和鼠标左右键，观战切换靠屏幕上这两个按钮；桌面端不创建也就不会显示 */
+  function syncSpecBtns() {
+    const on = !!(IS_TOUCH && G.spectate);
+    const a = document.getElementById('tSpecPrev');
+    const b = document.getElementById('tSpecNext');
+    if (a) a.style.display = on ? 'block' : 'none';
+    if (b) b.style.display = on ? 'block' : 'none';
+    const hint = document.querySelector('#specbar i');
+    if (hint) hint.textContent = IS_TOUCH ? '点下方「上一位 / 下一位」切换视角' : 'A / 左键 上一位　　D / 右键 下一位';
   }
 
   // 房间内昵称查重（不分大小写、忽略首尾空格）
@@ -12701,7 +12744,9 @@ window.SFX_DATA = {
       }
       G.players.forEach(function (p) {
         if (p.dead || !p.inPlay || p.spec || !it.active) return;
-        if (p.isBot) return;                 // 机器人不拾取：否则会站着把出生点旁的血包/枪自动吸走
+        // 站桩 bot 不拾取（否则会站着把出生点旁的血包/枪自动吸走）；
+        // 会走位的 AI 机器人和真人一样自己捡地上的枪和血包
+        if (p.isBot && !p.ai) return;
         const dx = p.x - it.x, dz = p.z - it.z, dy = p.y - it.y;
         if (dx * dx + dz * dz > 1.4 * 1.4) return;
         if (Math.abs(dy) > 1.6) return;
@@ -12830,6 +12875,8 @@ window.SFX_DATA = {
   }
   function updateSpecCount(n) {
     const el = ensureSpecCount();
+    // 自己就在观战：右上角那个「观战 N」对本人没意义，还挡视野，直接不显示
+    if (G.spectate) { el.style.display = 'none'; el.textContent = ''; return; }
     if (!n || n <= 0) { el.style.display = 'none'; el.textContent = ''; return; }
     el.textContent = '观战 ' + n;
     el.style.display = 'block';
@@ -13244,6 +13291,17 @@ window.SFX_DATA = {
       return;
     }
 
+    if (msg.t === 'stats') {
+      // 房主开新局清零人头/死亡：客户端照做，计分板不继承上一局
+      (msg.ids || []).forEach(function (id) {
+        const p = G.players.get(id);
+        if (p) { p.kills = 0; p.deaths = 0; }
+      });
+      const sbNow = $('scoreboard');
+      if (sbNow && !sbNow.classList.contains('hidden')) renderScoreboard();
+      return;
+    }
+
     if (msg.t === 'gg') {
       const p = G.players.get(msg.id);
       if (p) {
@@ -13279,7 +13337,7 @@ window.SFX_DATA = {
           // 复活必须退出观战，否则 hud 上的 spectating 类会一直挂着，准星被 CSS 隐藏
           G.spectate = false;
           G.specId = null;
-          $('hud').classList.remove('spectating');
+          $('hud').classList.remove('spectating'); syncSpecBtns();
           // 重生点由房主随机选定并随 respawn 消息下发，客户端直接用同一个坐标，避免两边各自抽点再被快照拉走
           const useMsg = (typeof msg.x === 'number' && isFinite(msg.x) && typeof msg.z === 'number' && isFinite(msg.z));
           const useY = (typeof msg.y === 'number' && isFinite(msg.y));
@@ -13572,7 +13630,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.27';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.28';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -16224,6 +16282,13 @@ window.SFX_DATA = {
     G.matchOver = false;           // 新开局，结算标记复位
     G.timeLeft = isGG() ? ggTimerSec() : ROUND_TIME;
     if (isGG()) G.players.forEach(function (p) { p.ggLv = 0; });   // 每局从第一把重新爬
+    // 新一局把上一局的人头/死亡清零（房主权威），并通知所有客户端一起清，
+    // 否则计分板会把上一局的战绩直接带进这一局
+    if (isHost) {
+      const stIds = [];
+      G.players.forEach(function (p) { p.kills = 0; p.deaths = 0; stIds.push(p.id); });
+      broadcast({ t: 'stats', ids: stIds });
+    }
     G.paused = false;
     const mt = $('modeTag');
     if (mt) mt.textContent = cfgText();
@@ -16280,6 +16345,14 @@ window.SFX_DATA = {
         }
         // 大厅里还没进场的人不画模型
         if (!p.inPlay || p.spec) { removePlayerMesh(p); return; }
+        // 新一局所有人都回到手枪 + 刀：机器人/远端玩家也不能把上一局手里的枪带进新局
+        p.slots = { 1: null, 2: 'usp', 3: 'knife' };
+        p.mag = { usp: 12, knife: 0 };
+        p.reserve = { usp: 100, knife: 0 };
+        p.weapon = WI.usp;
+        p.reloading = false;
+        p.scoped = false;
+        if (p.ai) aiReset(p);
         if (!p.mesh) addPlayerMesh(p);
       });
     }
@@ -16288,6 +16361,7 @@ window.SFX_DATA = {
     $('hud').classList.remove('hidden');
     if (IS_TOUCH && $('touchui')) $('touchui').classList.remove('hidden');
     $('hud').classList.toggle('spectating', G.spectate);
+  syncSpecBtns();
     hideDeathScreen();
 
     lastFrameT = 0;
@@ -16328,14 +16402,16 @@ window.SFX_DATA = {
       try { if (document.exitPointerLock) document.exitPointerLock(); } catch (e) { }
       mouseDown = false; rightDown = false;
       specPickDefault();
+      syncSpecBtns();
       showBigMsg('观 战', 1200);
     } else {
       G.spectate = false;
       local.spec = false; local.inPlay = true;
       respawnPlayer(local);            // 内部按队伍出生点复位，并补满血甲、清空刀动作
-      if ($('hud')) $('hud').classList.remove('spectating');
+      if ($('hud')) $('hud').classList.remove('spectating'); syncSpecBtns();
       updateViewModel();
       setTimeout(requestLock, 120);
+      syncSpecBtns();
       showBigMsg('回到对局', 1200);
     }
   }
@@ -17843,7 +17919,7 @@ window.SFX_DATA = {
     G.tq = null; G.tqLatest = null; G.clkOff = null; G.snapJit = 0; G.snapGap = null; G.snapArriveAt = 0;
     G.players.forEach(function (p) { p.snaps = null; p.sqLast = 0; });
     $('hud').classList.add('hidden');
-    $('hud').classList.remove('spectating');
+    $('hud').classList.remove('spectating'); syncSpecBtns();
     if ($('touchui')) $('touchui').classList.add('hidden');
     if (local) {
       local.inPlay = false; local.spec = false; local.dead = false; local.deadAt = 0;
@@ -18042,12 +18118,13 @@ window.SFX_DATA = {
     } else if (t === 'downloading') {
       updState = 'downloading';
       const pct = (m.pct === null || m.pct === undefined || m.pct < 0) ? -1 : m.pct;
-      if (pct >= 0) {
-        updShowLock('正在下载 v' + (m.ver || updVer) + '，请稍候', pct, '', null);
-      } else {
-        const mb = m.got ? (m.got / 1048576).toFixed(1) : '';
-        updShowLock('正在下载 v' + (m.ver || updVer) + (mb ? '，已下载 ' + mb + ' MB' : '') + '，请稍候', -1, '', null);
-      }
+      const got = m.got || 0, total = m.total || 0;
+      const fm = v => (v / 1048576).toFixed(1);
+      const sp = m.kbps > 0 ? (m.kbps >= 1024 ? (m.kbps / 1024).toFixed(1) + ' MB/s' : m.kbps + ' KB/s') : '';
+      let line = '正在下载 v' + (m.ver || updVer);
+      if (got > 0) line += ' · ' + fm(got) + (total > 0 ? '/' + fm(total) : '') + ' MB';
+      if (sp) line += ' · ' + sp;
+      updShowLock(line + '，请稍候', pct, '', null);
     } else if (t === 'ready') {
       updState = 'ready';
       updVer = m.ver || updVer;
@@ -18426,6 +18503,36 @@ window.SFX_DATA = {
         if (local.slots[order[idx]]) { switchSlot(order[idx]); return; }
       }
     });
+
+    /* 观战切换按钮：桌面用 A/D 与鼠标左右键，手机上只能靠这两个键 */
+    (function initSpecBtns() {
+      const mk = function (id, label, dir, left) {
+        if (document.getElementById(id)) return;
+        const b = document.createElement('button');
+        b.id = id;
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = 'position:absolute;bottom:6px;height:30px;width:84px;padding:0;border-radius:6px;' +
+          'border:1px solid rgba(143,216,255,.45);background:rgba(10,16,22,.72);color:#9fd8ff;' +
+          'font:700 12px/1 system-ui,-apple-system,sans-serif;letter-spacing:1px;' +
+          'display:none;pointer-events:auto;-webkit-tap-highlight-color:transparent;';
+        b.style.left = left;
+        const fire = function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (EDIT || !G.spectate) return;
+          specSwitch(dir);
+          b.classList.add('on');
+          setTimeout(function () { b.classList.remove('on'); }, 140);
+        };
+        b.addEventListener('touchstart', fire, { passive: false });
+        b.addEventListener('click', fire);
+        ui.appendChild(b);
+      };
+      mk('tSpecPrev', '上一位', -1, 'calc(50% - 128px)');
+      mk('tSpecNext', '下一位', 1, 'calc(50% + 44px)');
+      syncSpecBtns();
+    })();
 
     // 死亡、暂停、切后台时清掉所有按下的触屏按键（否则开火/移动会卡在按下状态）
     TOUCH.resetAll = function () {
