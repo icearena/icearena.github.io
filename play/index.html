@@ -7018,6 +7018,68 @@ window.SFX_DATA = {
   }
 
   /* ==================== 武器/玩家模型 ==================== */
+  /* 把一组里「同一材质、不会单独动」的直接子网格合并成一个网格。
+     人形由 ~90 个独立网格拼成（枪再叠 ~30 个），10 个人机就是 1200 次 draw call，手机端每次绘制都有 JS 开销。
+     只合并同一父分组里的 Mesh：分组本身的变换（腿/上半身/持枪点）原样保留，动画不受影响；
+     材质数组（刀身那种多材质）、带 userData.keep 的子节点、以及子 Group（持枪挂点/弹匣等）都不动。 */
+  function mergeStaticGroup(group) {
+    const byMat = new Map();
+    for (let i = 0; i < group.children.length; i++) {
+      const ch = group.children[i];
+      if (!ch.isMesh || Array.isArray(ch.material) || (ch.userData && ch.userData.keep)) continue;
+      let arr = byMat.get(ch.material);
+      if (!arr) { arr = []; byMat.set(ch.material, arr); }
+      arr.push(ch);
+    }
+    byMat.forEach(function (arr, mat) {
+      if (arr.length < 2) return;
+      let vCount = 0, iCount = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const g = arr[i].geometry;
+        const pos = g.attributes.position;
+        vCount += pos.count;
+        iCount += g.index ? g.index.count : pos.count;
+      }
+      const posArr = new Float32Array(vCount * 3);
+      const norArr = new Float32Array(vCount * 3);
+      const idxArr = vCount > 65535 ? new Uint32Array(iCount) : new Uint16Array(iCount);
+      let vo = 0, io = 0;
+      const v = new THREE.Vector3(), nm = new THREE.Matrix3();
+      for (let i = 0; i < arr.length; i++) {
+        const m = arr[i];
+        m.updateMatrix();
+        const mat4 = m.matrix;
+        nm.getNormalMatrix(mat4);
+        const g = m.geometry;
+        const pos = g.attributes.position, nor = g.attributes.normal;
+        const base = vo;
+        for (let k = 0; k < pos.count; k++) {
+          v.fromBufferAttribute(pos, k).applyMatrix4(mat4);
+          posArr[(vo + k) * 3] = v.x; posArr[(vo + k) * 3 + 1] = v.y; posArr[(vo + k) * 3 + 2] = v.z;
+          if (nor) {
+            v.fromBufferAttribute(nor, k).applyMatrix3(nm).normalize();
+            norArr[(vo + k) * 3] = v.x; norArr[(vo + k) * 3 + 1] = v.y; norArr[(vo + k) * 3 + 2] = v.z;
+          }
+        }
+        if (g.index) { const ix = g.index; for (let k = 0; k < ix.count; k++) idxArr[io++] = base + ix.getX(k); }
+        else { for (let k = 0; k < pos.count; k++) idxArr[io++] = base + k; }
+        vo += pos.count;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(norArr, 3));
+      geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+      geo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = true;
+      group.add(mesh);
+      for (let i = 0; i < arr.length; i++) {
+        group.remove(arr[i]);
+        if (arr[i].geometry && arr[i].geometry.dispose) arr[i].geometry.dispose();
+      }
+    });
+  }
+
   function makePlayerMesh(team) {
     const g = new THREE.Group();
     const isT = team === 'T';
@@ -7175,6 +7237,8 @@ window.SFX_DATA = {
     g.userData.legs = legsG;
     g.userData.up = upG;
     g.userData.isPlayer = true;      // 场景里认得出这是玩家模型，用于清理孤儿模型
+    mergeStaticGroup(legsG);
+    mergeStaticGroup(upG);           // gunHolder 是 Group 会被跳过，仍是独立挂点
     g.traverse(function (o) { if (o.isMesh) o.frustumCulled = true; });
     return g;
   }
@@ -8722,6 +8786,7 @@ window.SFX_DATA = {
     let m = null;
     try { m = buildWeaponModel(key, { detail: true }); } catch (e) { m = null; }
     if (!m) return;
+    mergeStaticGroup(m);             // 枪的零件合并成几个大网格（持枪挂点只改 m 的变换，合并后照样跟着走）
     const s = 0.62;
     m.scale.setScalar(s);
     const gp = m.userData.grip || { x: 0, y: -0.02, z: 0.10 };
@@ -9526,46 +9591,78 @@ window.SFX_DATA = {
   }
 
   /* ==================== 射线 ==================== */
-  function rayBox(ox, oy, oz, dx, dy, dz, b, maxT) {
+  /* 标量 slab 求交：射线 (ox,oy,oz)+t·(dx,dy,dz) 与轴对齐盒相交，返回进入距离 tmin（起点在盒内返回 0），不相交返回 -1。
+     全部写成标量：以前每次调用都 new 三个数组 + 一个返回对象，子弹/视线多的时候这里产生大量短命对象拖慢 GC */
+  function rayAABB(ox, oy, oz, dx, dy, dz, minx, miny, minz, maxx, maxy, maxz, maxT) {
     let tmin = 0, tmax = maxT;
-    const o = [ox, oy, oz], d = [dx, dy, dz], mn = b.min, mx = b.max;
-    for (let i = 0; i < 3; i++) {
-      if (Math.abs(d[i]) < 1e-8) {
-        if (o[i] < mn[i] || o[i] > mx[i]) return -1;
-      } else {
-        let t1 = (mn[i] - o[i]) / d[i];
-        let t2 = (mx[i] - o[i]) / d[i];
-        if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
-        if (t1 > tmin) tmin = t1;
-        if (t2 < tmax) tmax = t2;
-        if (tmin > tmax) return -1;
-      }
+    if (Math.abs(dx) < 1e-8) { if (ox < minx || ox > maxx) return -1; }
+    else {
+      let t1 = (minx - ox) / dx, t2 = (maxx - ox) / dx;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return -1;
+    }
+    if (Math.abs(dy) < 1e-8) { if (oy < miny || oy > maxy) return -1; }
+    else {
+      let t1 = (miny - oy) / dy, t2 = (maxy - oy) / dy;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return -1;
+    }
+    if (Math.abs(dz) < 1e-8) { if (oz < minz || oz > maxz) return -1; }
+    else {
+      let t1 = (minz - oz) / dz, t2 = (maxz - oz) / dz;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return -1;
     }
     return tmin;
   }
 
-  // 射线进出盒子的参数距离（用于计算穿透厚度），并返回入射面的法线
+  function rayBox(ox, oy, oz, dx, dy, dz, b, maxT) {
+    return rayAABB(ox, oy, oz, dx, dy, dz, b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2], maxT);
+  }
+
+  // 射线进出盒子的参数距离（用于计算穿透厚度），并返回入射面的法线。
+  // 结果写回复用的 RAY_SPAN 对象（零分配）：调用方拿到后必须立刻把字段拷到局部变量，下一次调用会覆盖它
+  const RAY_SPAN = { tin: 0, tout: 0, nx: 0, ny: 0, nz: 0, thick: 0 };
+  const SPAN_BOX = { min: [0, 0, 0], max: [0, 0, 0] };
   function rayBoxSpan(ox, oy, oz, dx, dy, dz, b, maxT) {
     let tmin = 0, tmax = maxT, ax = -1, sg = 1;
-    const o = [ox, oy, oz], d = [dx, dy, dz], mn = b.min, mx = b.max;
-    for (let i = 0; i < 3; i++) {
-      if (Math.abs(d[i]) < 1e-8) {
-        if (o[i] < mn[i] || o[i] > mx[i]) return null;
-      } else {
-        let t1 = (mn[i] - o[i]) / d[i];
-        let t2 = (mx[i] - o[i]) / d[i];
-        if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
-        if (t1 > tmin) { tmin = t1; ax = i; sg = (d[i] > 0) ? -1 : 1; }
-        if (t2 < tmax) tmax = t2;
-        if (tmin > tmax) return null;
-      }
+    const mn = b.min, mx = b.max;
+    if (Math.abs(dx) < 1e-8) { if (ox < mn[0] || ox > mx[0]) return null; }
+    else {
+      let t1 = (mn[0] - ox) / dx, t2 = (mx[0] - ox) / dx;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) { tmin = t1; ax = 0; sg = (dx > 0) ? -1 : 1; }
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return null;
+    }
+    if (Math.abs(dy) < 1e-8) { if (oy < mn[1] || oy > mx[1]) return null; }
+    else {
+      let t1 = (mn[1] - oy) / dy, t2 = (mx[1] - oy) / dy;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) { tmin = t1; ax = 1; sg = (dy > 0) ? -1 : 1; }
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return null;
+    }
+    if (Math.abs(dz) < 1e-8) { if (oz < mn[2] || oz > mx[2]) return null; }
+    else {
+      let t1 = (mn[2] - oz) / dz, t2 = (mx[2] - oz) / dz;
+      if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+      if (t1 > tmin) { tmin = t1; ax = 2; sg = (dz > 0) ? -1 : 1; }
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return null;
     }
     if (tmax <= 0.0001) return null;
-    const n = [0, 0, 0];
-    if (ax >= 0) n[ax] = sg;
+    RAY_SPAN.tin = tmin; RAY_SPAN.tout = tmax;
+    RAY_SPAN.nx = (ax === 0) ? sg : 0; RAY_SPAN.ny = (ax === 1) ? sg : 0; RAY_SPAN.nz = (ax === 2) ? sg : 0;
     // 墙体厚度取入射面法线方向的尺寸（1m 厚的墙无论什么角度都是 1m）
-    const thick = (ax >= 0) ? (mx[ax] - mn[ax]) : (tmax - tmin);
-    return { tin: tmin, tout: tmax, nx: n[0], ny: n[1], nz: n[2], thick: thick };
+    RAY_SPAN.thick = (ax >= 0) ? (mx[ax] - mn[ax]) : (tmax - tmin);
+    return RAY_SPAN;
   }
 
   // CS 四段判定：头 / 胸 / 腹 / 腿
@@ -9579,6 +9676,26 @@ window.SFX_DATA = {
       { n: 'stomach', m: ZONE_STOMACH, min: [p.x - 0.28, p.y + h * 0.40, p.z - 0.22], max: [p.x + 0.28, p.y + h * 0.58, p.z + 0.22] },
       { n: 'legs', m: ZONE_LEGS, min: [p.x - 0.26, p.y + 0.02, p.z - 0.20], max: [p.x + 0.26, p.y + h * 0.40, p.z + 0.20] }
     ];
+  }
+
+  // 无分配的玩家判定框求交：返回最近命中距离（没命中返回 -1），命中部位序号（0头1胸2腹3腿）写到 HB_ZONE。
+  // 四个盒子的尺寸与 playerHitBoxes 逐字一致，只是不 new 数组不 new 对象——每颗子弹每层都要对每个玩家判一次
+  let HB_ZONE = 0;
+  function playerHitTest(p, ox, oy, oz, dx, dy, dz, maxT) {
+    const c = p.crouchT || 0;
+    const h = (p.onGround === false) ? (PH - 0.09 * c) : playerHeight(p);
+    const px = p.x, py = p.y, pz = p.z;
+    let tp = maxT, zone = -1;
+    let t = rayAABB(ox, oy, oz, dx, dy, dz, px - 0.17, py + h - 0.34, pz - 0.17, px + 0.17, py + h, pz + 0.17, tp);
+    if (t >= 0 && t < tp) { tp = t; zone = 0; }
+    t = rayAABB(ox, oy, oz, dx, dy, dz, px - 0.31, py + h * 0.58, pz - 0.24, px + 0.31, py + h - 0.34, pz + 0.24, tp);
+    if (t >= 0 && t < tp) { tp = t; zone = 1; }
+    t = rayAABB(ox, oy, oz, dx, dy, dz, px - 0.28, py + h * 0.40, pz - 0.22, px + 0.28, py + h * 0.58, pz + 0.22, tp);
+    if (t >= 0 && t < tp) { tp = t; zone = 2; }
+    t = rayAABB(ox, oy, oz, dx, dy, dz, px - 0.26, py + 0.02, pz - 0.20, px + 0.26, py + h * 0.40, pz + 0.20, tp);
+    if (t >= 0 && t < tp) { tp = t; zone = 3; }
+    HB_ZONE = zone;
+    return zone >= 0 ? tp : -1;
   }
 
   function dirFrom(yaw, pitch) {
@@ -9612,6 +9729,8 @@ window.SFX_DATA = {
     return dirFrom(yaw - ox / cp, clamp(pitch + oy, -1.5, 1.5));
   }
 
+  const TR_PLAYERS = [];       // traceShotStraight 内复用的玩家快照数组（同步调用，不会重入）
+  const TR_HITIDS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   function traceShotStraight(shooter, ox, oy, oz, dir, maxT, wallPen) {
     wallPen = wallPen || 0;
     const res = {
@@ -9625,7 +9744,10 @@ window.SFX_DATA = {
     let traveled = 0;
     let budget = PEN_MAX_THICK;       // 剩余可穿透厚度（所有枪一致）
     let mul = 1;
-    const hitIds = {};                // 已经打穿过的人，不再重复判定
+    const trPlayers = TR_PLAYERS;
+    trPlayers.length = 0;
+    G.players.forEach(function (p) { trPlayers.push(p); });
+    let hitN = 0;                     // 已经打穿过的人（存 id，不再每次调用新建对象）
     let stopped = false;              // 是否中途停下（打中不穿射的人 / 被墙挡住）
 
     for (let layer = 0; layer <= 12; layer++) {
@@ -9633,43 +9755,54 @@ window.SFX_DATA = {
       if (rem <= 0.001) break;
 
       // 最近的可穿透/阻挡墙面（起点在盒子内部时忽略，避免贴墙失效）
-      let tw = rem, wspan = null;
+      // 只在更近时把 RAY_SPAN 里的字段拷到标量（RAY_SPAN 是复用的，不能长期持有引用）
+      let tw = rem, wHit = false, wTin = 0, wTout = 0, wNx = 0, wNy = 0, wNz = 0, wThick = 0;
       for (let i = 0; i < colliders.length; i++) {
         const b = colliders[i];
         if (b.off) continue;      // 开着的闸门不挡子弹
         let sp;
         if (b.ob) {               // 斜盒：把射线转进盒子自己的坐标系再算，法线转回世界
-          const dx = px - b.cx, dz = pz - b.cz;
-          sp = rayBoxSpan(dx * b.c - dz * b.s, py, dx * b.s + dz * b.c,
-            dir.x * b.c - dir.z * b.s, dir.y, dir.x * b.s + dir.z * b.c,
-            { min: [-b.hx, b.min[1], -b.hz], max: [b.hx, b.max[1], b.hz] }, rem);
-          if (sp) { const nx0 = sp.nx, nz0 = sp.nz; sp.nx = nx0 * b.c + nz0 * b.s; sp.nz = -nx0 * b.s + nz0 * b.c; }
+          const ddx = px - b.cx, ddz = pz - b.cz;
+          SPAN_BOX.min[0] = -b.hx; SPAN_BOX.min[1] = b.min[1]; SPAN_BOX.min[2] = -b.hz;
+          SPAN_BOX.max[0] = b.hx; SPAN_BOX.max[1] = b.max[1]; SPAN_BOX.max[2] = b.hz;
+          sp = rayBoxSpan(ddx * b.c - ddz * b.s, py, ddx * b.s + ddz * b.c,
+            dir.x * b.c - dir.z * b.s, dir.y, dir.x * b.s + dir.z * b.c, SPAN_BOX, rem);
+          if (sp && sp.tin > 0.0001 && sp.tin < tw) {
+            const nx0 = sp.nx, nz0 = sp.nz;
+            tw = sp.tin; wHit = true; wTin = sp.tin; wTout = sp.tout; wThick = sp.thick;
+            wNx = nx0 * b.c + nz0 * b.s; wNy = sp.ny; wNz = -nx0 * b.s + nz0 * b.c;
+          }
         } else if (b.sg) {        // 圆管：同样转进管道坐标系，横向按半径给
-          const dx = px - (b.ax + b.bx) / 2, dz = pz - (b.az + b.bz) / 2;
-          sp = rayBoxSpan(dx * b.c - dz * b.s, py, dx * b.s + dz * b.c,
-            dir.x * b.c - dir.z * b.s, dir.y, dir.x * b.s + dir.z * b.c,
-            { min: [-b.hl - b.r, b.min[1], -b.r], max: [b.hl + b.r, b.max[1], b.r] }, rem);
-          if (sp) { const nx0 = sp.nx, nz0 = sp.nz; sp.nx = nx0 * b.c + nz0 * b.s; sp.nz = -nx0 * b.s + nz0 * b.c; }
+          const ddx = px - (b.ax + b.bx) / 2, ddz = pz - (b.az + b.bz) / 2;
+          SPAN_BOX.min[0] = -b.hl - b.r; SPAN_BOX.min[1] = b.min[1]; SPAN_BOX.min[2] = -b.r;
+          SPAN_BOX.max[0] = b.hl + b.r; SPAN_BOX.max[1] = b.max[1]; SPAN_BOX.max[2] = b.r;
+          sp = rayBoxSpan(ddx * b.c - ddz * b.s, py, ddx * b.s + ddz * b.c,
+            dir.x * b.c - dir.z * b.s, dir.y, dir.x * b.s + dir.z * b.c, SPAN_BOX, rem);
+          if (sp && sp.tin > 0.0001 && sp.tin < tw) {
+            const nx0 = sp.nx, nz0 = sp.nz;
+            tw = sp.tin; wHit = true; wTin = sp.tin; wTout = sp.tout; wThick = sp.thick;
+            wNx = nx0 * b.c + nz0 * b.s; wNy = sp.ny; wNz = -nx0 * b.s + nz0 * b.c;
+          }
         } else {
           sp = rayBoxSpan(px, py, pz, dir.x, dir.y, dir.z, b, rem);
+          if (sp && sp.tin > 0.0001 && sp.tin < tw) {
+            tw = sp.tin; wHit = true; wTin = sp.tin; wTout = sp.tout; wThick = sp.thick;
+            wNx = sp.nx; wNy = sp.ny; wNz = sp.nz;
+          }
         }
-        if (!sp) continue;
-        if (sp.tin <= 0.0001) continue;
-        if (sp.tin < tw) { tw = sp.tin; wspan = sp; }
       }
 
       // 最近的玩家命中区（同一发子弹里已经被打穿的人不再参战）
       let tp = rem, tPlayer = null, tZone = null;
-      G.players.forEach(function (p) {
-        if (p === shooter || p.dead || !p.inPlay || p.spec) return;
-        if (hitIds[p.id]) return;
-        const boxes = playerHitBoxes(p);
-        for (let k = 0; k < boxes.length; k++) {
-          const b = boxes[k];
-          const t = rayBox(px, py, pz, dir.x, dir.y, dir.z, b, Math.min(tp, rem));
-          if (t >= 0 && t < tp) { tp = t; tPlayer = p; tZone = b; }
-        }
-      });
+      for (let pi = 0; pi < trPlayers.length; pi++) {
+        const p = trPlayers[pi];
+        if (p === shooter || p.dead || !p.inPlay || p.spec) continue;
+        let skip = false;
+        for (let hi = 0; hi < hitN; hi++) if (TR_HITIDS[hi] === p.id) { skip = true; break; }
+        if (skip) continue;
+        const t = playerHitTest(p, px, py, pz, dir.x, dir.y, dir.z, Math.min(tp, rem));
+        if (t >= 0 && t < tp) { tp = t; tPlayer = p; tZone = playerHitBoxes(p)[HB_ZONE]; }
+      }
 
       if (tPlayer && tp <= tw) {
         traveled += tp;
@@ -9686,7 +9819,7 @@ window.SFX_DATA = {
           res.wallMul = mul;
           res.x = hx; res.y = hy; res.z = hz;
         }
-        hitIds[tPlayer.id] = 1;
+        if (hitN < TR_HITIDS.length) TR_HITIDS[hitN++] = tPlayer.id;
         // 能不能接着打身后的人：刀/穿透力为 0 的枪打不穿人；穿人一次伤害按穿透力衰减
         if (wallPen <= 0.05) { stopped = true; break; }
         mul *= clamp(0.30 + wallPen * 0.55, 0.22, 0.94);
@@ -9697,35 +9830,35 @@ window.SFX_DATA = {
         continue;
       }
 
-      if (!wspan) break;                      // 前面没墙也没人 → 打到最大射程
+      if (!wHit) break;                      // 前面没墙也没人 → 打到最大射程
 
       // 这一层墙的厚度：按入射面法向尺寸算（斜射不会凭空变厚），但不超过实际穿越长度
-      const thick = Math.max(0, Math.min(wspan.thick || 0, wspan.tout - wspan.tin));
+      const thick = Math.max(0, Math.min(wThick, wTout - wTin));
 
-      // 不能穿（刀/穿透比例 0）、混凝土（noPen）、厚度超预算 → 停在墙面
-      if (wallPen <= 0.001 || wspan.noPen || thick > budget) {
-        traveled += wspan.tin;
+      // 不能穿（刀/穿透比例 0）、厚度超预算 → 停在墙面
+      if (wallPen <= 0.001 || thick > budget) {
+        traveled += wTin;
         res.endT = traveled;
         res.endX = ox + dir.x * traveled; res.endY = oy + dir.y * traveled; res.endZ = oz + dir.z * traveled;
         if (!res.player) {
           res.t = traveled;
           res.blocked = true; res.hitWall = true;
           res.wallMul = mul;
-          res.nx = wspan.nx; res.ny = wspan.ny; res.nz = wspan.nz;
+          res.nx = wNx; res.ny = wNy; res.nz = wNz;
           res.x = res.endX; res.y = res.endY; res.z = res.endZ;
         }
         return res;
       }
 
       // 真的穿过去了：记录入射点（带入射面法线，用于留黑孔）
-      res.entries.push([ox + dir.x * (traveled + wspan.tin), oy + dir.y * (traveled + wspan.tin), oz + dir.z * (traveled + wspan.tin),
-        wspan.nx, wspan.ny, wspan.nz]);
+      res.entries.push([ox + dir.x * (traveled + wTin), oy + dir.y * (traveled + wTin), oz + dir.z * (traveled + wTin),
+        wNx, wNy, wNz]);
 
       budget -= thick;
       mul *= wallPen;
       res.walls++;
       // 从出口稍微往后一点继续（避免再次命中同一盒子）
-      const adv = wspan.tout + 0.003;
+      const adv = wTout + 0.003;
       traveled += adv;
       px = ox + dir.x * traveled;
       py = oy + dir.y * traveled;
@@ -10756,7 +10889,46 @@ window.SFX_DATA = {
     return n;
   }
 
+  // 每个 bot 的「性格」：只在第一次被创建时随机洗一次（复活/新一局都沿用），
+  // 让一队人不会总是同一条路线、同一个目标、同一个节奏——那是军训，不是真人。
+  //   entry  突击：走得最快、偏好正面压上、不太绕路
+  //   flank  包抄：偏好从侧面绕到敌人斜后方再打
+  //   anchor 卡位：守在自家半场附近，有近处情报才去支援
+  //   roam   游走：在地图中间区域来回游荡找人，路线最随机
+  // 角色按同队已有 bot 数轮流分配，保证一队里四种都有。
+  const AI_ROLES = ['entry', 'flank', 'anchor', 'roam'];
+  function aiMakePersona(p) {
+    let n = 0;
+    if (G.players) G.players.forEach(function (o) { if (o.ai && o.team === p.team && o !== p) n++; });
+    const role = AI_ROLES[n % AI_ROLES.length];
+    const r = Math.random;
+    let flankMin = 0.5, flankMax = 1.15;
+    if (role === 'entry') { flankMin = 0.2; flankMax = 0.55; }
+    else if (role === 'flank') { flankMin = 0.8; flankMax = 1.45; }
+    else if (role === 'anchor') { flankMin = 0.3; flankMax = 0.8; }
+    p.aiPersona = {
+      role: role,
+      side: r() < 0.5 ? -1 : 1,              // 偏好从目标的哪一侧绕
+      flankAng: flankMin + r() * (flankMax - flankMin),   // 绕到目标侧面的角度
+      flankDist: 2.6 + r() * 4.0,            // 接近点离目标多远
+      caution: r(),                           // 越高越谨慎：接近时放慢、停得多
+      pause: 0.75 + r() * 0.75,               // 停顿/观望时长的倍率
+      rangeK: 0.82 + r() * 0.42               // 个人偏好的交战距离倍率
+    };
+  }
+  function aiPersona(p) {
+    if (!p.aiPersona) aiMakePersona(p);
+    return p.aiPersona;
+  }
+
   function aiReset(p) {
+    aiPersona(p);                       // 性格不随复活重置
+    p.aiHome = { x: p.x, z: p.z };      // 这次出生的位置（守点角色围绕这里活动）
+    p.aiHomeYaw = p.yaw || 0;
+    p.aiHunt = null; p.aiHuntUntil = 0;           // 没情报时自己搜过去的点
+    p.aiAppr = null; p.aiApprUntil = 0;           // 对目标算的侧向接近点
+    p.aiHoldUntil = 0; p.aiHoldYaw = 0; p.aiHoldYawAt = 0; p.aiNextPauseAt = 0;
+    p.aiAnchorSweepAt = 0; p.aiAnchorYaw = 0; p.aiAnchorSpot = null;
     p.aiTarget = 0; p.aiVis = false; p.aiSeeAt = 0; p.aiScanAt = 0;
     p.aiBurst = 0; p.aiBurstMax = 4 + Math.floor(Math.random() * 4);
     p.aiPauseUntil = 0; p.aiStrafeAt = 0; p.aiStrafeSign = 1;
@@ -10768,6 +10940,7 @@ window.SFX_DATA = {
     p.aiLeverAt = 0; p.aiLeverIdx = -1; p.aiLeverGiveAt = 0;
     p.aiHear = null; p.aiInfo = null; p.aiSpot = null; p.aiHoldUntil = 0;
     p.aiNearPath = null; p.aiNearI = 0; p.aiNearAt = 0; p.aiNearLeft = 99; p.aiPlanFailAt = 0;
+    p.aiPlanWaitAt = 0; p.aiWanderWaitAt = 0;
     p.aiProbeAt = 0; p.aiProbeUntil = 0; p.aiProbeYaw = 0; p.aiProbeFail = 0; p.aiProbeBest = 1e9;
     p.lastFireAt = 0;
     p.aiStuckAt = 0; p.aiSlideUntil = 0; p.aiSlideSign = 1;
@@ -10832,19 +11005,54 @@ window.SFX_DATA = {
 
   // 能不能看见 q：从自己的眼睛朝对方的头 / 胸 / 腰腹各打一条直线，任意一条第一个打中的是 q 就算「看见」
   // （用直线不打抛物线：判断视线不该被弹道下坠二次干扰；三点采样避免只瞄胸口时被矮墙误挡）
+  // 性能：直接标量求交（rayAABB / playerHitTest），不 new 数组、不调 traceShotStraight ——
+  // 每个 bot 每 110ms 就要对每个敌人打 3 条，以前每条都要分配上千个临时对象
+  const AI_SEE_PTS = [0.86, 0.60, 0.26];
+  const AI_PLAYERS = [];            // aiScan 内复用的玩家快照（aiSees 也用同一份，同步调用不重入）
   function aiSees(p, q, dist) {
     if (dist > AI_SKILL.seeRange) return false;
-    const ey = p.y + eyeOffset(p);
+    const ox = p.x, oy = p.y + eyeOffset(p), oz = p.z;
     const qh = playerHeight(q);
-    const dx = q.x - p.x, dz = q.z - p.z;
-    const flat = Math.max(0.2, Math.hypot(dx, dz));
-    const yaw = Math.atan2(-dx, -dz);
-    const pts = [0.86, 0.60, 0.26];
-    for (let i = 0; i < pts.length; i++) {
-      const ty = q.y + qh * pts[i];
-      const dir = dirFrom(yaw, Math.atan2(ty - ey, flat));
-      const r = traceShotStraight(p, p.x, ey, p.z, dir, Math.hypot(flat, ty - ey) + 0.6, 0);
-      if (r.player === q) return true;
+    for (let i = 0; i < 3; i++) {
+      const ty = q.y + qh * AI_SEE_PTS[i];
+      const dd = q.x - ox, dy0 = ty - oy, dz0 = q.z - oz;
+      const len = Math.sqrt(dd * dd + dy0 * dy0 + dz0 * dz0);
+      if (len < 0.05) return true;
+      const dx = dd / len, dy = dy0 / len, dz = dz0 / len;
+      const maxT = len + 0.6;
+      const tq = playerHitTest(q, ox, oy, oz, dx, dy, dz, maxT);
+      if (tq < 0) continue;
+      // 最近的墙：与 traceShotStraight 同口径（起点在盒内忽略，取最先撞上的盒面）
+      let tw = maxT;
+      for (let ci = 0; ci < colliders.length; ci++) {
+        const b = colliders[ci];
+        if (b.off) continue;
+        let t;
+        if (b.ob) {
+          const lx = ox - b.cx, lz = oz - b.cz;
+          t = rayAABB(lx * b.c - lz * b.s, oy, lx * b.s + lz * b.c,
+            dx * b.c - dz * b.s, dy, dx * b.s + dz * b.c,
+            -b.hx, b.min[1], -b.hz, b.hx, b.max[1], b.hz, tw);
+        } else if (b.sg) {
+          const lx = ox - (b.ax + b.bx) / 2, lz = oz - (b.az + b.bz) / 2;
+          t = rayAABB(lx * b.c - lz * b.s, oy, lx * b.s + lz * b.c,
+            dx * b.c - dz * b.s, dy, dx * b.s + dz * b.c,
+            -b.hl - b.r, b.min[1], -b.r, b.hl + b.r, b.max[1], b.r, tw);
+        } else {
+          t = rayBox(ox, oy, oz, dx, dy, dz, b, tw);
+        }
+        if (t > 0.0001 && t < tw) tw = t;
+      }
+      if (tq > tw) continue;             // 墙更近：这条视线被墙挡住
+      // 别的玩家挡在前面？只有 q 是第一个被打中的才算看见
+      let blocked = false;
+      for (let pi = 0; pi < AI_PLAYERS.length; pi++) {
+        const r = AI_PLAYERS[pi];
+        if (r === p || r === q || r.dead || !r.inPlay || r.spec) continue;
+        const tr = playerHitTest(r, ox, oy, oz, dx, dy, dz, tq);
+        if (tr >= 0 && tr < tq) { blocked = true; break; }
+      }
+      if (!blocked) return true;
     }
     return false;
   }
@@ -10852,14 +11060,34 @@ window.SFX_DATA = {
   // 每 scanMs 一次：先找「眼睛看得见的」，看不见就听最近的枪声，再不行用队友报来的方位。
   // 听得见/队友报的只给个大致位置（用来绕过去），不能直接开火——开火必须 aiVis 为真。
   function aiScan(p, now) {
-    let best = 0, bestD = 1e9, vis = 0, visD = 1e9;
-    G.players.forEach(function (q) {
-      if (q === p || q.dead || !q.inPlay || q.spec || q.team === p.team) return;
-      const d = Math.hypot(q.x - p.x, q.z - p.z);
-      if (d < bestD) { bestD = d; best = q.id; }
-      if (d <= AI_SKILL.seeRange && aiSees(p, q, d)) { if (d < visD) { visD = d; vis = q.id; } }
-    });
+    const list = AI_PLAYERS;
+    list.length = 0;
+    G.players.forEach(function (q) { list.push(q); });
+    const per = aiPersona(p);
     const prev = p.aiTarget;
+    // 队友扎堆打同一个人的惩罚：同一个人已经被几个队友盯着，就倾向换别人，别一队人排着队追同一个屁股。
+    // 突击手不太在乎（就是要顶上去），守点的/包抄的更愿意换目标。
+    const spreadK = (per.role === 'entry') ? 0.45 : (per.role === 'anchor' ? 1.5 : 1);
+    let best = 0, bestD = 1e9, vis = 0, visD = 1e9;
+    for (let i = 0; i < list.length; i++) {
+      const q = list[i];
+      if (q === p || q.dead || !q.inPlay || q.spec || q.team === p.team) continue;
+      const ddx = q.x - p.x, ddz = q.z - p.z;
+      const d = Math.sqrt(ddx * ddx + ddz * ddz);
+      let watch = 0;
+      for (let j = 0; j < list.length; j++) {
+        const r = list[j];
+        if (r !== p && r.ai && r.team === p.team && !r.dead && r.aiTarget === q.id) watch++;
+      }
+      const spread = watch * spreadK * (3.5 + per.caution * 4.5);
+      const stick = (q.id === prev) ? (p.aiVis ? 5.5 : 3.0) : 0;   // 咬住当前目标，不来回换
+      const sd = d + spread - stick;
+      if (sd < bestD) { bestD = sd; best = q.id; }
+      if (d <= AI_SKILL.seeRange && aiSees(p, q, d)) {
+        const sv = d + spread - ((q.id === prev) ? 4.5 : 0);
+        if (sv < visD) { visD = sv; vis = q.id; }
+      }
+    }
     p.aiTarget = vis || best;
     p.aiVis = !!vis;
     if (vis && (prev !== vis || !p.aiSeeAt)) p.aiSeeAt = now;   // 刚看见 → 反应时间从这一刻算
@@ -10871,28 +11099,34 @@ window.SFX_DATA = {
       return;
     }
     // 听：对方 1.8 秒内开过枪，或者就在 6 米内跑动，方位大概知道（带 2 米误差，人耳也没那么准）
-    let hear = null;
-    G.players.forEach(function (q) {
-      if (q === p || q.dead || !q.inPlay || q.spec || q.team === p.team) return;
-      const d = Math.hypot(q.x - p.x, q.z - p.z);
-      if (d > 30) return;
-      if (!(q.lastFireAt && now - q.lastFireAt < 1800) && d > 6) return;
-      if (!hear || d < hear.d) hear = { d: d, x: q.x, z: q.z };
-    });
-    if (hear) p.aiHear = { x: hear.x + (Math.random() - 0.5) * 2, z: hear.z + (Math.random() - 0.5) * 2, at: now };
+    let hearD = 1e9, hearX = 0, hearZ = 0, hasHear = false;
+    for (let i = 0; i < list.length; i++) {
+      const q = list[i];
+      if (q === p || q.dead || !q.inPlay || q.spec || q.team === p.team) continue;
+      const ddx = q.x - p.x, ddz = q.z - p.z;
+      const d = Math.sqrt(ddx * ddx + ddz * ddz);
+      if (d > 30) continue;
+      if (!(q.lastFireAt && now - q.lastFireAt < 1800) && d > 6) continue;
+      if (!hasHear || d < hearD) { hasHear = true; hearD = d; hearX = q.x; hearZ = q.z; }
+    }
+    if (hasHear) p.aiHear = { x: hearX + (Math.random() - 0.5) * 2, z: hearZ + (Math.random() - 0.5) * 2, at: now };
     // 队友报点：900ms 内队友看见的敌人位置（README 式的「他刚在那边」）
-    let mate = null;
-    G.players.forEach(function (r) {
-      if (!r.ai || r === p || r.dead || !r.inPlay || r.team !== p.team || !r.aiSpot) return;
-      if (now - r.aiSpot.at > 900) return;
-      const d = Math.hypot(r.aiSpot.x - p.x, r.aiSpot.z - p.z);
-      if (!mate || d < mate.d) mate = { d: d, x: r.aiSpot.x, z: r.aiSpot.z };
-    });
+    let mateD = 1e9, mateX = 0, mateZ = 0, hasMate = false;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (!r.ai || r === p || r.dead || !r.inPlay || r.team !== p.team || !r.aiSpot) continue;
+      if (now - r.aiSpot.at > 900) continue;
+      const ddx = r.aiSpot.x - p.x, ddz = r.aiSpot.z - p.z;
+      const d = Math.sqrt(ddx * ddx + ddz * ddz);
+      if (!hasMate || d < mateD) { hasMate = true; mateD = d; mateX = r.aiSpot.x; mateZ = r.aiSpot.z; }
+    }
     const hFresh = p.aiHear && now - p.aiHear.at < 1800;
-    if (hFresh && (!mate || Math.hypot(p.aiHear.x - p.x, p.aiHear.z - p.z) < mate.d)) {
+    let hearDist = 1e9;
+    if (hFresh) { const hx = p.aiHear.x - p.x, hz = p.aiHear.z - p.z; hearDist = Math.sqrt(hx * hx + hz * hz); }
+    if (hFresh && (!hasMate || hearDist < mateD)) {
       p.aiInfo = p.aiHear;
-    } else if (mate) {
-      p.aiInfo = { x: mate.x, z: mate.z, at: now };
+    } else if (hasMate) {
+      p.aiInfo = { x: mateX, z: mateZ, at: now };
     } else {
       p.aiInfo = null;
     }
@@ -10932,6 +11166,51 @@ window.SFX_DATA = {
     return 28;
   }
 
+  // 没有亲眼/队友/枪声情报时，bot 不该清楚知道敌人真实坐标（那样像透视）。
+  // 按角色挑一个「自己觉得敌人会在的方向」去搜：突击直插、包抄从侧面斜插、游走随机乱转。
+  function aiHuntSpot(p, now) {
+    if (p.aiHunt && now < (p.aiHuntUntil || 0)) return p.aiHunt;
+    const per = aiPersona(p), c = aiArea();
+    let ex = 0, ez = 0, en = 0;
+    for (const q of G.players.values()) {
+      if (q.team === p.team || q.dead || !q.inPlay || q.spec) continue;
+      ex += q.x; ez += q.z; en++;
+    }
+    if (en) { ex /= en; ez /= en; } else { ex = 0; ez = 0; }
+    let ang = Math.atan2(ez - p.z, ex - p.x) + (Math.random() - 0.5) * 0.85;
+    let r = 8 + Math.random() * 9;
+    if (per.role === 'flank') { ang += per.side * 0.55; r = 12 + Math.random() * 9; }
+    else if (per.role === 'roam') { ang += (Math.random() - 0.5) * 1.9; r = 9 + Math.random() * 12; }
+    else if (per.role === 'entry') { ang += per.side * 0.16; r = 11 + Math.random() * 8; }
+    const x = clamp(p.x + Math.cos(ang) * r, -c, c), z = clamp(p.z + Math.sin(ang) * r, -c, c);
+    p.aiHunt = { x: x, z: z };
+    p.aiHuntUntil = now + 2200 + Math.random() * 2600;
+    return p.aiHunt;
+  }
+
+  // 对目标坐标算一个「个人侧向接近点」：每个 bot 从自己偏好的那一侧绕过去，
+  // 不是全队沿同一条 A* 路径走到同一个点（那样四个人会一个跟着一个排成一条线）。
+  function aiApproach(p, tx, tz, now, per) {
+    const a = p.aiAppr;
+    if (a && now < (p.aiApprUntil || 0) && Math.abs(a.tx - tx) < 2.5 && Math.abs(a.tz - tz) < 2.5) return a;
+    const c = aiArea();
+    const dx = tx - p.x, dz = tz - p.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1.2) {
+      p.aiAppr = { tx: tx, tz: tz, x: tx, z: tz };
+      p.aiApprUntil = now + 900 + Math.random() * 700;
+      return p.aiAppr;
+    }
+    const ux = dx / d, uz = dz / d;
+    const off = Math.min(per.flankDist, d * 0.55);      // 还远的时候只偏一点点，越近绕得越开
+    const back = Math.min(1.6, d * 0.2);
+    const x = clamp(tx - uz * per.side * off - ux * back, -c, c);
+    const z = clamp(tz + ux * per.side * off - uz * back, -c, c);
+    p.aiAppr = { tx: tx, tz: tz, x: x, z: z };
+    p.aiApprUntil = now + 1400 + Math.random() * 1300;
+    return p.aiAppr;
+  }
+
   /* ============ 简易网格导航（只给 AI 用，玩家物理完全不动） ============
      1 米一格的占据栅格 + 8 邻域 BFS，最后用「这两点能不能直连」把锯齿拉直。
      能不能站人沿用物理口径：比跨步台阶矮的算能踩过去，只在头顶的（门楣、横梁）不算挡路。
@@ -10940,7 +11219,14 @@ window.SFX_DATA = {
   const NAV_N = Math.round((NAV_HALF * 2) / NAV_CELL);
   const NAV_NEAR = 0.26;              // 判定时把格子向外扩一点，近似人体半径（太大会把 0.9m 的门洞整个封住）
   let navBlock = null, navKey = '';
-  let navPrev = null, navSeen = null, navQueue = null;   // BFS 复用的缓冲，避免每次规划都新分配
+  // A* 复用缓冲：stamp 数组（每次规划不用再 fill 2.8 万格），二进制堆（并行数组）
+  let navPrev = null, navG = null, navSeenS = null, navDoneS = null, navStampCur = 0;
+  let navHeapId = null, navHeapKey = null, navHeapN = 0, navQueueBuf = null;
+  const NAV_RAW = [];                 // 路线回溯/拉直复用的数字数组（x,z 交替）
+  // 导航时间预算：hostTick 每 tick 只给导航这么多毫秒，超了就返回 NAV_DEFER，调用方把重算推到后面的 tick
+  const NAV_DEFER = { defer: 1 };
+  const NAV_BUDGET_MS = 1.2;
+  let navBudgetOn = false, navBudgetEnd = 0;
 
   function navBlockedAt(x, z) {
     for (let i = 0; i < colliders.length; i++) {
@@ -11002,61 +11288,140 @@ window.SFX_DATA = {
     return null;
   }
 
-  function navWalkable(x0, z0, x1, z1) {
-    const d = Math.hypot(x1 - x0, z1 - z0);
-    const n = Math.max(1, Math.ceil(d / 0.4));
+  // 网格直线可通：沿线段每 0.3m 采样，落进 navBlock 格就算挡。
+  // 与原来的 navWalkable（每 0.4m 扫一遍全部 colliders）判定素材同源，但每样本 O(1)
+  const NAV_DX = [1, -1, 0, 0, 1, 1, -1, -1], NAV_DZ = [0, 0, 1, -1, 1, -1, 1, -1];
+  function navLineFree(x0, z0, x1, z1) {
+    const dx = x1 - x0, dz = z1 - z0;
+    const d = Math.sqrt(dx * dx + dz * dz);
+    const n = Math.max(1, Math.ceil(d / 0.3));
     for (let k = 1; k <= n; k++) {
       const t = k / n;
-      if (navBlockedAt(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t)) return false;
+      const cx = Math.floor((x0 + dx * t + NAV_HALF) / NAV_CELL);
+      const cz = Math.floor((z0 + dz * t + NAV_HALF) / NAV_CELL);
+      if (cx < 0 || cz < 0 || cx >= NAV_N || cz >= NAV_N) continue;
+      if (navBlock[cz * NAV_N + cx]) return false;
     }
     return true;
   }
 
-  // (sx,sz) → (tx,tz) 的折线；走不通返回 null（调用方退回「直走 + 卡墙绕行」）
+  function navEnsureBuf() {
+    const N2 = NAV_N * NAV_N;
+    if (!navPrev) {
+      navPrev = new Int32Array(N2);
+      navG = new Int32Array(N2);
+      navSeenS = new Int32Array(N2);
+      navDoneS = new Int32Array(N2);
+      navHeapId = new Int32Array(N2 * 2);
+      navHeapKey = new Int32Array(N2 * 2);
+      navStampCur = 0;
+    }
+  }
+  function navNewStamp() {
+    navStampCur++;
+    if (navStampCur > 2000000000) { navSeenS.fill(0); navDoneS.fill(0); navStampCur = 1; }
+    return navStampCur;
+  }
+  function navHeapPush(id, key) {
+    if (navHeapN >= navHeapId.length) {
+      const nn = navHeapId.length * 2;
+      const a = new Int32Array(nn); a.set(navHeapId); navHeapId = a;
+      const b = new Int32Array(nn); b.set(navHeapKey); navHeapKey = b;
+    }
+    let i = navHeapN++;
+    while (i > 0) {
+      const pa = (i - 1) >> 1;
+      if (navHeapKey[pa] <= key) break;
+      navHeapId[i] = navHeapId[pa]; navHeapKey[i] = navHeapKey[pa];
+      i = pa;
+    }
+    navHeapId[i] = id; navHeapKey[i] = key;
+  }
+  function navHeapPop() {
+    const top = navHeapId[0];
+    const n = --navHeapN;
+    if (n > 0) {
+      const lid = navHeapId[n], lkey = navHeapKey[n];
+      let i = 0;
+      for (;;) {
+        let c = i * 2 + 1;
+        if (c >= n) break;
+        if (c + 1 < n && navHeapKey[c + 1] < navHeapKey[c]) c++;
+        if (navHeapKey[c] >= lkey) break;
+        navHeapId[i] = navHeapId[c]; navHeapKey[i] = navHeapKey[c];
+        i = c;
+      }
+      navHeapId[i] = lid; navHeapKey[i] = lkey;
+    }
+    return top;
+  }
+
+  // 把回溯出来的格子中心（NAV_RAW，goal→start 倒序）翻正，按需追加终点，再贪心拉直成路点数组
+  function navSmooth(sx, sz, appendEnd, tx, tz) {
+    // 倒序（格心从 goal 回溯到 start，要翻成 start→goal）
+    for (let i = 0, j = NAV_RAW.length - 2; i < j; i += 2, j -= 2) {
+      const a = NAV_RAW[i]; NAV_RAW[i] = NAV_RAW[j]; NAV_RAW[j] = a;
+      const b = NAV_RAW[i + 1]; NAV_RAW[i + 1] = NAV_RAW[j + 1]; NAV_RAW[j + 1] = b;
+    }
+    if (appendEnd) NAV_RAW.push(tx, tz);
+    const out = [];
+    const nRaw = NAV_RAW.length;
+    let px = sx, pz = sz, ri = 0;
+    while (ri < nRaw) {
+      let j = nRaw - 2;
+      for (; j > ri; j -= 2) if (navLineFree(px, pz, NAV_RAW[j], NAV_RAW[j + 1])) break;
+      out.push({ x: NAV_RAW[j], z: NAV_RAW[j + 1] });
+      px = NAV_RAW[j]; pz = NAV_RAW[j + 1];
+      ri = j + 2;
+    }
+    return out;
+  }
+
+  // (sx,sz) → (tx,tz) 的折线；走不通返回 null（调用方退回「直走 + 卡墙绕行」）；本 tick 导航预算用尽返回 NAV_DEFER
+  // A*（8 邻域，直走 10 / 斜走 14，octile 启发）+ 时间戳访问标记 + 二进制堆
   function navRoute(sx, sz, tx, tz) {
+    if (navBudgetOn && performance.now() > navBudgetEnd) return NAV_DEFER;
     navBuild();
     const s = navFreeNear(navCell(sx), navCell(sz));
     const t = navFreeNear(navCell(tx), navCell(tz));
     if (!s || !t) return null;
-    const N2 = NAV_N * NAV_N;
+    navEnsureBuf();
     const start = s[1] * NAV_N + s[0], goal = t[1] * NAV_N + t[0];
     if (start === goal) return [{ x: tx, z: tz }];
-    if (!navPrev) {
-      navPrev = new Int32Array(N2); navSeen = new Uint8Array(N2); navQueue = new Int32Array(N2);
-    }
-    navPrev.fill(-1); navSeen.fill(0);
-    const prev = navPrev, seen = navSeen, q = navQueue;
-    let qh = 0, qt = 0, found = false;
-    q[qt++] = start; seen[start] = 1;
-    const DX = [1, -1, 0, 0, 1, 1, -1, -1], DZ = [0, 0, 1, -1, 1, -1, 1, -1];
-    while (qh < qt) {
-      const cur = q[qh++];
+    const stamp = navNewStamp();
+    const gx = goal % NAV_N, gz = (goal / NAV_N) | 0;
+    const hx0 = Math.abs(s[0] - gx), hz0 = Math.abs(s[1] - gz);
+    navHeapN = 0;
+    navG[start] = 0; navPrev[start] = -1; navSeenS[start] = stamp;
+    navHeapPush(start, 10 * (hx0 + hz0) - 6 * (hx0 < hz0 ? hx0 : hz0));
+    let found = false, pops = 0;
+    while (navHeapN > 0) {
+      const cur = navHeapPop();
+      if (navDoneS[cur] === stamp) continue;
+      navDoneS[cur] = stamp;
       if (cur === goal) { found = true; break; }
+      if ((++pops & 255) === 0 && navBudgetOn && performance.now() > navBudgetEnd) return NAV_DEFER;
       const cx = cur % NAV_N, cz = (cur / NAV_N) | 0;
+      const gCur = navG[cur];
+      const rowZ = cz * NAV_N;
       for (let k = 0; k < 8; k++) {
-        const nx = cx + DX[k], nz = cz + DZ[k];
+        const nx = cx + NAV_DX[k], nz = cz + NAV_DZ[k];
         if (nx < 0 || nz < 0 || nx >= NAV_N || nz >= NAV_N) continue;
         const ni = nz * NAV_N + nx;
-        if (seen[ni] || navBlock[ni]) continue;
-        if (k >= 4 && (navBlock[cz * NAV_N + nx] || navBlock[nz * NAV_N + cx])) continue;   // 别贴着墙角斜穿
-        seen[ni] = 1; prev[ni] = cur; q[qt++] = ni;
+        if (navBlock[ni]) continue;
+        if (k >= 4 && (navBlock[rowZ + nx] || navBlock[nz * NAV_N + cx])) continue;   // 别贴着墙角斜穿
+        const ng = gCur + (k >= 4 ? 14 : 10);
+        if (navSeenS[ni] === stamp && navG[ni] <= ng) continue;
+        navSeenS[ni] = stamp; navG[ni] = ng; navPrev[ni] = cur;
+        const hx = nx > gx ? nx - gx : gx - nx, hz = nz > gz ? nz - gz : gz - nz;
+        navHeapPush(ni, ng + 10 * (hx + hz) - 6 * (hx < hz ? hx : hz));
       }
     }
     if (!found) return null;
-    const raw = [];
+    NAV_RAW.length = 0;
     let c = goal;
-    while (c !== start && c >= 0) { raw.push({ x: navCenter(c % NAV_N), z: navCenter((c / NAV_N) | 0) }); c = prev[c]; }
-    raw.reverse();
-    raw.push({ x: tx, z: tz });
-    // 拉直：从当前点往前找「能一条直线走通」的最远路点，把中间的锯齿全跳掉
-    const out = [];
-    let px = sx, pz = sz, i = 0;
-    while (i < raw.length) {
-      let j = raw.length - 1;
-      for (; j > i; j--) if (navWalkable(px, pz, raw[j].x, raw[j].z)) break;
-      out.push(raw[j]); px = raw[j].x; pz = raw[j].z; i = j + 1;
-    }
-    return out;
+    while (c !== start && c >= 0) { NAV_RAW.push(navCenter(c % NAV_N), navCenter((c / NAV_N) | 0)); c = navPrev[c]; }
+    return navSmooth(sx, sz, true, tx, tz);
   }
 
   /* 目标那边走不过去（隔着没开的气闸、分属两个房间、上下楼层）时用：
@@ -11064,45 +11429,42 @@ window.SFX_DATA = {
      这样 AI 会像真人一样先摸到门口/楼梯口/能看见的拐角，走不到就守着，
      而不是贴着墙一直顶——那样看着就像隔着墙和对面干瞪眼。 */
   function navRouteNear(sx, sz, tx, tz) {
+    if (navBudgetOn && performance.now() > navBudgetEnd) return NAV_DEFER;
     navBuild();
     const s = navFreeNear(navCell(sx), navCell(sz));
     if (!s) return null;
+    navEnsureBuf();
     const N2 = NAV_N * NAV_N;
-    if (!navPrev) { navPrev = new Int32Array(N2); navSeen = new Uint8Array(N2); navQueue = new Int32Array(N2); }
-    navPrev.fill(-1); navSeen.fill(0);
-    const prev = navPrev, seen = navSeen, q = navQueue;
+    if (!navQueueBuf) navQueueBuf = new Int32Array(N2);
+    const q = navQueueBuf;
+    const stamp = navNewStamp();
     const start = s[1] * NAV_N + s[0];
     const gx = navCell(tx), gz = navCell(tz);
-    let qh = 0, qt = 0, best = start, bd = 1e9;
-    q[qt++] = start; seen[start] = 1;
-    const DX = [1, -1, 0, 0, 1, 1, -1, -1], DZ = [0, 0, 1, -1, 1, -1, 1, -1];
+    let qh = 0, qt = 0, best = start, bd = 1e18;   // bd 用平方距离，省掉每格一次 hypot
+    q[qt++] = start; navSeenS[start] = stamp; navPrev[start] = -1;
     while (qh < qt) {
       const cur = q[qh++];
       const cx = cur % NAV_N, cz = (cur / NAV_N) | 0;
-      const d = Math.hypot(cx - gx, cz - gz);
-      if (d < bd) { bd = d; best = cur; if (d <= 1) break; }
+      const ddx = cx - gx, ddz = cz - gz;
+      const d2 = ddx * ddx + ddz * ddz;
+      if (d2 < bd) { bd = d2; best = cur; if (d2 <= 1) break; }
+      const rowZ = cz * NAV_N;
       for (let k = 0; k < 8; k++) {
-        const nx = cx + DX[k], nz = cz + DZ[k];
+        const nx = cx + NAV_DX[k], nz = cz + NAV_DZ[k];
         if (nx < 0 || nz < 0 || nx >= NAV_N || nz >= NAV_N) continue;
         const ni = nz * NAV_N + nx;
-        if (seen[ni] || navBlock[ni]) continue;
-        if (k >= 4 && (navBlock[cz * NAV_N + nx] || navBlock[nz * NAV_N + cx])) continue;
-        seen[ni] = 1; prev[ni] = cur; q[qt++] = ni;
+        if (navSeenS[ni] === stamp || navBlock[ni]) continue;
+        if (k >= 4 && (navBlock[rowZ + nx] || navBlock[nz * NAV_N + cx])) continue;
+        navSeenS[ni] = stamp; navPrev[ni] = cur; q[qt++] = ni;
       }
     }
-    if (best === start) return { path: null, left: bd };
-    const raw = [];
+    const bdOut = Math.sqrt(bd);
+    if (best === start) return { path: null, left: bdOut };
+    NAV_RAW.length = 0;
     let c = best;
-    while (c !== start && c >= 0) { raw.push({ x: navCenter(c % NAV_N), z: navCenter((c / NAV_N) | 0) }); c = prev[c]; }
-    raw.reverse();
-    const out = [];
-    let px = sx, pz = sz, i = 0;
-    while (i < raw.length) {
-      let j = raw.length - 1;
-      for (; j > i; j--) if (navWalkable(px, pz, raw[j].x, raw[j].z)) break;
-      out.push(raw[j]); px = raw[j].x; pz = raw[j].z; i = j + 1;
-    }
-    return { path: out, left: bd };
+    while (c !== start && c >= 0) { NAV_RAW.push(navCenter(c % NAV_N), navCenter((c / NAV_N) | 0)); c = navPrev[c]; }
+    const out = navSmooth(sx, sz, false, 0, 0);
+    return { path: out, left: bdOut };
   }
   // 该重算路线了？路走完了、目标挪了 3 米以上、或者卡了太久（planMs×3）就重算。
   // 规划失败也要退避一个 planMs：否则「目标那边根本走不到」时每帧都会跑一次全图 BFS。
@@ -11113,20 +11475,41 @@ window.SFX_DATA = {
     const expired = !p.aiPathHard || now >= p.aiPathHard;
     if (alive && !moved && !expired) return;
     if (!alive && !moved && p.aiPlanFailAt && now < p.aiPlanFailAt) return;
+    if (now < (p.aiPlanWaitAt || 0)) return;        // 上一 tick 导航预算用完了：等下一 tick 再算，旧路线先继续用
+    const rt = navRoute(p.x, p.z, tx, tz);
+    if (rt === NAV_DEFER) { p.aiPlanWaitAt = now + 45; return; }
     p.aiPathAt = now + AI_SKILL.planMs;
     p.aiPathHard = now + AI_SKILL.planMs * 3;
     p.aiPathGoal = { x: tx, z: tz };
-    p.aiPath = navRoute(p.x, p.z, tx, tz);
+    p.aiPath = rt;
     p.aiPathI = 0;
-    p.aiPlanFailAt = p.aiPath ? 0 : now + AI_SKILL.planMs;
+    p.aiPlanFailAt = rt ? 0 : now + AI_SKILL.planMs;
   }
   // 沿路线走一步：转向当前路点并前进；路线走完返回 false
   function aiWalk(p) {
     if (!p.aiPath || p.aiPathI >= p.aiPath.length) return false;
     const pt = p.aiPath[p.aiPathI];
     const dx = pt.x - p.x, dz = pt.z - p.z;
-    if (Math.hypot(dx, dz) < 0.75) { p.aiPathI++; return p.aiPathI < p.aiPath.length; }
-    let d = Math.atan2(-dx, -dz) - p.yaw;
+    const flat = Math.hypot(dx, dz);
+    if (flat < 0.75) { p.aiPathI++; return p.aiPathI < p.aiPath.length; }
+    let yawTo = Math.atan2(-dx, -dz);
+    // 正前方有队友贴太近就从他另一侧绕开半步：别一个踩一个脚印排成一条直线
+    let steer = 0;
+    const fx = dx / flat, fz = dz / flat;
+    for (const r of G.players.values()) {
+      if (r === p || r.dead || !r.inPlay || r.spec || r.team !== p.team) continue;
+      const rx = r.x - p.x, rz = r.z - p.z;
+      const d2 = rx * rx + rz * rz;
+      if (d2 > 2.25 || d2 < 0.0001) continue;                 // 1.5m 以内才管
+      const md = Math.sqrt(d2);
+      if ((rx * fx + rz * fz) <= 0.3 * md) continue;          // 只看正前方/侧前方
+      let dy = Math.atan2(-rx, -rz) - yawTo;
+      while (dy > Math.PI) dy -= Math.PI * 2;
+      while (dy < -Math.PI) dy += Math.PI * 2;
+      steer -= (dy >= 0 ? 1 : -1) * (1.5 - md) * 0.35;
+    }
+    if (steer) yawTo += clamp(steer, -0.45, 0.45);
+    let d = yawTo - p.yaw;
     while (d > Math.PI) d -= Math.PI * 2;
     while (d < -Math.PI) d += Math.PI * 2;
     p.yaw += d * Math.min(1, AI_SKILL.turnRate * TICK);
@@ -11158,6 +11541,7 @@ window.SFX_DATA = {
     const L = ST_LEVERS[best], inp = p.input;
     if (now < (p.aiLeverGiveAt || 0)) return false;     // 刚判定过「到闸点没路」，别反复重算 BFS
     aiPlan(p, L.sx, L.sz, now);
+    if (now < (p.aiPlanWaitAt || 0)) return false;      // 导航预算延后：这帧先正常作战，别误判成「没路」白等 4 秒
     if (!p.aiPath || !p.aiPath.length) {
       // 到闸点根本没路：说明自己被困在一个还没开门的气闸舱里（大厅内重生就会这样），
       // 只能像真人一样等外面把闸拉了；原地顶墙只会抖，退回去正常作战/巡逻，4 秒再试一次。
@@ -11267,9 +11651,11 @@ window.SFX_DATA = {
     const e = g.err * moving * (p.input.crouch ? 0.7 : 1);
     hostFire(p, p.yaw + (Math.random() - 0.5) * 2 * e, p.pitch + (Math.random() - 0.5) * 2 * e, p.weapon, false);
   }
-  // 太远要压上：优先沿网格路线走（绕墙、绕箱子、借掩体），而不是朝敌人直线插过去
+  // 太远要压上：优先沿网格路线走（绕墙、绕箱子、借掩体），而不是朝敌人直线插过去。
+  // 冲的是每个人自己的侧向接近点，不是同一个敌人坐标，避免几个人挤成一条线。
   function aiPush(p, q, now) {
-    aiPlan(p, q.x, q.z, now);
+    const ap = aiApproach(p, q.x, q.z, now, aiPersona(p));
+    aiPlan(p, ap.x, ap.z, now);
     if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) return true;
     return false;
   }
@@ -11278,6 +11664,7 @@ window.SFX_DATA = {
   function aiFight(p, q, dist, now) {
     const inp = p.input;
     const g = aiGun(WEAPONS[p.weapon]);
+    const per = aiPersona(p);
     aiAim(p, q);
     if (WEAPONS[p.weapon] && WEAPONS[p.weapon].melee) {
       inp.f = dist > 1.3 ? 1 : 0;     // 持刀：一路贴上去，贴到 1.3m 停住挥砍，别把对方顶着推走
@@ -11285,7 +11672,7 @@ window.SFX_DATA = {
       return;
     }
     const s = aiMoveGuard(p, now);
-    if (dist > g.far) {
+    if (dist > g.far * per.rangeK) {
       if (!aiPush(p, q, now)) {                       // 有路线就沿路线压上
         inp.f = 1;                                    // 路线不通才直走，并靠卡墙检测斜着绕
         if (s) { if (s > 0) inp.r = 1; else inp.l = 1; }
@@ -11315,16 +11702,96 @@ window.SFX_DATA = {
   // 门一开网格重建就接着走。贴着墙一直顶，就是玩家看到的「隔墙相望」。
   function aiChase(p, q, now) {
     const inp = p.input;
-    const tx = p.aiInfo ? p.aiInfo.x : q.x;
-    const tz = p.aiInfo ? p.aiInfo.z : q.z;
-    aiPlan(p, tx, tz, now);
-    if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) return;
+    const per = aiPersona(p);
+    // 守点的：没看见人、也没有近处情报，就守在自家半场往前一点的位置（不是杵在出生点），
+    // 朝敌方方向左右观察；不跟着大部队一路往前压（否则一队 bot 永远抱成一团走同一条线）。
+    if (per.role === 'anchor' && !p.aiVis) {
+      const hx = p.aiHome ? p.aiHome.x : p.x, hz = p.aiHome ? p.aiHome.z : p.z;
+      if (!p.aiAnchorSpot) {
+        // 从出生点朝地图中心方向挪 7~11 米、再左右偏一点当卡位点（每次复活随机一次）
+        const c = aiArea();
+        let dx = -hx, dz = -hz;
+        let hl = Math.hypot(dx, dz);
+        if (hl < 2) { const y0 = p.aiHomeYaw || p.yaw; dx = -Math.sin(y0); dz = -Math.cos(y0); hl = 1; }
+        dx /= hl; dz /= hl;
+        const adv = 7 + Math.random() * 4.5;
+        const lat = (Math.random() - 0.5) * 4.5;
+        p.aiAnchorSpot = {
+          x: clamp(hx + dx * adv - dz * lat, -c, c),
+          z: clamp(hz + dz * adv + dx * lat, -c, c)
+        };
+      }
+      const sx = p.aiAnchorSpot.x, sz = p.aiAnchorSpot.z;
+      const infoNear = p.aiInfo && Math.hypot(p.aiInfo.x - sx, p.aiInfo.z - sz) < 22;
+      if (!infoNear) {
+        const sd = Math.hypot(sx - p.x, sz - p.z);
+        if (sd > 1.8) {
+          aiPlan(p, sx, sz, now);
+          if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) return;
+        } else {
+          if (!p.aiAnchorSweepAt || now >= p.aiAnchorSweepAt) {
+            p.aiAnchorSweepAt = now + 1400 + Math.random() * 1900;
+            p.aiAnchorYaw = (p.aiHomeYaw || p.yaw) + (Math.random() - 0.5) * 1.1;
+          }
+          let da = (p.aiAnchorYaw || p.aiHomeYaw || p.yaw) - p.yaw;
+          while (da > Math.PI) da -= Math.PI * 2;
+          while (da < -Math.PI) da += Math.PI * 2;
+          p.yaw += da * Math.min(1, AI_SKILL.turnRate * 0.45 * TICK);
+          p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+        }
+        p.aiPath = null; p.aiPathI = 0;
+        return;
+      }
+    }
+    // 情报：亲眼看到转进来的位置 / 枪声 / 队友报点。都没有时不要透视敌人真实坐标，
+    // 按自己的性格挑一个方向搜过去。
+    let tx, tz;
+    if (p.aiInfo) { tx = p.aiInfo.x; tz = p.aiInfo.z; }
+    else { const hp = aiHuntSpot(p, now); tx = hp.x; tz = hp.z; }
+
+    // 赶路途中偶尔停一下左右看看/听一听（谨慎的性格停得多），不是闷头一条线冲到底
+    if (p.aiHoldUntil && now < p.aiHoldUntil) {
+      if (!p.aiHoldYawAt || now >= p.aiHoldYawAt) {
+        p.aiHoldYawAt = now + 200 + Math.random() * 260;
+        p.aiHoldYaw = (p.aiHoldBase || p.yaw) + (Math.random() - 0.5) * 1.5;
+      }
+      let dh = p.aiHoldYaw - p.yaw;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      p.yaw += dh * Math.min(1, AI_SKILL.turnRate * 0.85 * TICK);
+      p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+      return;
+    }
+    if (!p.aiNextPauseAt || now >= p.aiNextPauseAt) {
+      p.aiNextPauseAt = now + (1500 + Math.random() * 2700) * per.pause;
+      if (per.role !== 'entry' && (p.aiPath || p.aiNearPath) &&
+          Math.random() < 0.28 + per.caution * 0.38) {
+        p.aiHoldUntil = now + (240 + Math.random() * 420) * per.pause;
+        p.aiHoldBase = p.yaw; p.aiHoldYaw = p.yaw; p.aiHoldYawAt = 0;
+        return;
+      }
+    }
+
+    // 每个人从自己偏好的侧面接近，不踩同一条路径、不围到同一个点上
+    const ap = aiApproach(p, tx, tz, now, per);
+    const gx = ap.x, gz = ap.z;
+    aiPlan(p, gx, gz, now);
+    if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) {
+      // 快摸到情报点还比较谨慎的会放慢脚步（静步接近）
+      if (per.caution > 0.62 && p.aiInfo &&
+          Math.hypot(p.aiInfo.x - p.x, p.aiInfo.z - p.z) < 13) inp.walk = 1;
+      return;
+    }
     if (!p.aiNearPath || now >= (p.aiNearAt || 0)) {
-      p.aiNearAt = now + AI_SKILL.planMs * 2;
-      const nr = navRouteNear(p.x, p.z, tx, tz);
-      p.aiNearPath = (nr && nr.path && nr.path.length) ? nr.path : null;
-      p.aiNearLeft = nr ? nr.left : 99;
-      p.aiNearI = 0;
+      const nr = navRouteNear(p.x, p.z, gx, gz);
+      if (nr === NAV_DEFER) {
+        p.aiNearAt = now + 70;          // 导航预算用完了：一点点后再试，这帧先摸路
+      } else {
+        p.aiNearAt = now + AI_SKILL.planMs * 2;
+        p.aiNearPath = (nr && nr.path && nr.path.length) ? nr.path : null;
+        p.aiNearLeft = nr ? nr.left : 99;
+        p.aiNearI = 0;
+      }
     }
     if (p.aiNearPath && p.aiNearI < p.aiNearPath.length) {
       const pt = p.aiNearPath[p.aiNearI];
@@ -11342,13 +11809,13 @@ window.SFX_DATA = {
     }
     // 能到的都到过了：朝目标方向「摸路」——随机偏开一个角度走一小段，摸门、摸楼梯口、摸拐角。
     // 真人找不到路时也是这么左右试，站在墙前不动就成了玩家说的「隔墙相望」。
-    const dNow = Math.hypot(tx - p.x, tz - p.z);
+    const dNow = Math.hypot(gx - p.x, gz - p.z);
     if (!p.aiProbeAt || now >= p.aiProbeAt) {
       p.aiProbeAt = now + 1300;
       if (dNow < (p.aiProbeBest || 1e9) - 0.8) { p.aiProbeFail = 0; } else { p.aiProbeFail = (p.aiProbeFail || 0) + 1; }
       p.aiProbeBest = Math.min(p.aiProbeBest || 1e9, dNow);
       const spread = 0.7 + Math.min(1.1, (p.aiProbeFail || 0) * 0.35);   // 越摸不到，偏得越开
-      p.aiProbeYaw = Math.atan2(-(tx - p.x), -(tz - p.z)) + (Math.random() < 0.5 ? -1 : 1) * spread;
+      p.aiProbeYaw = Math.atan2(-(gx - p.x), -(gz - p.z)) + (Math.random() < 0.5 ? -1 : 1) * spread;
       p.aiProbeUntil = now + 650;
     }
     if (now < (p.aiProbeUntil || 0)) {
@@ -11361,7 +11828,15 @@ window.SFX_DATA = {
       p.aiPath = null; p.aiPathI = 0;
       return;
     }
-    aiAim(p, q);
+    // 实在没处走了：面朝大概方向（不是透视敌人真实坐标）
+    const fdx = gx - p.x, fdz = gz - p.z;
+    if (Math.abs(fdx) + Math.abs(fdz) > 0.05) {
+      let df = Math.atan2(-fdx, -fdz) - p.yaw;
+      while (df > Math.PI) df -= Math.PI * 2;
+      while (df < -Math.PI) df += Math.PI * 2;
+      p.yaw += df * Math.min(1, AI_SKILL.turnRate * TICK);
+    }
+    p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
     p.aiPath = null; p.aiPathI = 0;
   }
   // 没主武器（槽 1 为空）时，挑最近的、能走到的一把地面长枪当巡逻目标；没有就返回 null
@@ -11379,6 +11854,7 @@ window.SFX_DATA = {
     }
     if (!best) return null;
     const route = navRoute(p.x, p.z, best.x, best.z);
+    if (route === NAV_DEFER) return NAV_DEFER;
     if (!route || !route.length) return null;
     return { pt: { x: best.x, z: best.z }, rt: route };
   }
@@ -11390,21 +11866,34 @@ window.SFX_DATA = {
     const need = !p.aiWander || now >= (p.aiWanderUntil || 0) ||
       Math.hypot(p.aiWander.x - p.x, p.aiWander.z - p.z) < 1.5;
     if (need) {
-      let pt = null, rt = null;
+      if (now < (p.aiWanderWaitAt || 0)) {
+        // 上一 tick 导航预算用完了：沿已有路线先走，没有就原地等下一 tick 再挑目标
+        if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) return;
+        return;
+      }
+      let pt = null, rt = null, defer = false;
       const pg = aiGunGoal(p);              // 手里没长枪：先去捡最近的地面长枪（和真人一样找枪）
-      if (pg) { pt = pg.pt; rt = pg.rt; }
-      for (let k = 0; k < 6 && !pt; k++) {
+      if (pg === NAV_DEFER) defer = true;
+      else if (pg) { pt = pg.pt; rt = pg.rt; }
+      for (let k = 0; k < 6 && !pt && !defer; k++) {
         const a = Math.random() * Math.PI * 2, r = 6 + Math.random() * 14;
         const x = clamp(p.x + Math.cos(a) * r, -c, c), z = clamp(p.z + Math.sin(a) * r, -c, c);
         const route = navRoute(p.x, p.z, x, z);
+        if (route === NAV_DEFER) { defer = true; break; }
         if (route && route.length) { pt = { x: x, z: z }; rt = route; }
       }
-      if (!pt) {
+      if (!pt && !defer) {
         const nr = navRouteNear(p.x, p.z, p.x + (Math.random() - 0.5) * 18, p.z + (Math.random() - 0.5) * 18);
-        if (nr && nr.path && nr.path.length) { rt = nr.path; pt = rt[rt.length - 1]; }
+        if (nr === NAV_DEFER) defer = true;
+        else if (nr && nr.path && nr.path.length) { rt = nr.path; pt = rt[rt.length - 1]; }
+      }
+      if (defer) {
+        p.aiWanderWaitAt = now + 55;
+        if (p.aiPath && p.aiPathI < p.aiPath.length && aiWalk(p)) return;
+        return;
       }
       p.aiWander = pt || p.aiWander || { x: p.x, z: p.z };
-      p.aiWanderUntil = now + 4500;
+      p.aiWanderUntil = now + (3000 + Math.random() * 3200) * aiPersona(p).pause;
       p.aiPath = rt || null; p.aiPathI = 0; p.aiPathAt = now;
       p.aiPathGoal = pt ? { x: pt.x, z: pt.z } : null;
       p.aiPathHard = now + AI_SKILL.planMs * 3;
@@ -11450,7 +11939,7 @@ window.SFX_DATA = {
     inp.f = 0; inp.b = 0; inp.l = 0; inp.r = 0; inp.jump = 0; inp.crouch = 0; inp.walk = 0;
     if (p.reloading) return;                        // 换弹时站住不动
     aiPickWeapon(p);                                // 在主武器/手枪/刀之间按自己的枪位挑一把
-    if (!p.aiScanAt || now >= p.aiScanAt) { p.aiScanAt = now + AI_SKILL.scanMs; aiScan(p, now); }
+    if (!p.aiScanAt || now >= p.aiScanAt) { p.aiScanAt = now + AI_SKILL.scanMs + Math.random() * 35; aiScan(p, now); }   // 错开 35ms 内随机，避免所有 bot 同一帧一起扫
     const q = p.aiTarget ? G.players.get(p.aiTarget) : null;
     if (!q || q.dead || !q.inPlay || q.spec || q.team === p.team) {
       p.aiTarget = 0; p.aiVis = false; p.aiSeeAt = 0;
@@ -12572,6 +13061,10 @@ window.SFX_DATA = {
       if (G.timeLeft < 0) G.timeLeft = 0;
     }
     const now = performance.now();
+    // 本 tick 的导航预算：AI 寻路总耗时超过 NAV_BUDGET_MS 就返回 NAV_DEFER，把重算顺延到后面的 tick，
+    // 避免 8 个人机在同一帧一起重算路线造成 10ms 级帧尖峰
+    navBudgetOn = true;
+    navBudgetEnd = now + NAV_BUDGET_MS;
     G.players.forEach(function (p) {
       if (!p.inPlay || p.spec) return;      // 大厅/观战的人不参与物理
       // 换弹完成
@@ -12594,6 +13087,7 @@ window.SFX_DATA = {
 
     // 拾取判定
     checkPickups(now);
+    navBudgetOn = false;
   }
 
   /* 逐发装填推进：到点塞一发，弹药立刻 +1；塞满弹仓或备弹见底就收手。
@@ -13630,7 +14124,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.28';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.29';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
