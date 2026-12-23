@@ -1882,8 +1882,8 @@ window.SFX_DATA = {
   const colliders = [];   // {min:[x,y,z], max:[x,y,z]}
   let hudSlots = null;    // 右下角枪械栏的三行 DOM 缓存
 
-  const SPAWN_T = [{ x: -4, z: 25 }, { x: 4, z: 25 }, { x: 0, z: 26 }];
-  const SPAWN_CT = [{ x: -4, z: -25 }, { x: 4, z: -25 }, { x: 0, z: -26 }];
+  const SPAWN_T = [{ x: -4, y: 1.2, z: 25 }, { x: 4, y: 1.2, z: 25 }, { x: 0, y: 1.2, z: 26 }];
+  const SPAWN_CT = [{ x: -4, y: 1.2, z: -25 }, { x: 4, y: 1.2, z: -25 }, { x: 0, y: 1.2, z: -26 }];
   // 冻土冰渠门外 19.6 米处有一道 2.4 米高的 L 形挡墙（x 覆盖 ±4~±7），
   // 原来的 ±4 出生点正好被它堵在门口正对面，看着像背对场地。这里把两个人收紧到门内侧。
   const SPAWN_T_FROST = [{ x: -1.6, z: 25 }, { x: 1.6, z: 25 }, { x: 0, z: 26 }];
@@ -10956,6 +10956,7 @@ window.SFX_DATA = {
     p.aiProbeAt = 0; p.aiProbeUntil = 0; p.aiProbeYaw = 0; p.aiProbeFail = 0; p.aiProbeBest = 1e9;
     p.lastFireAt = 0;
     p.aiStuckAt = 0; p.aiSlideUntil = 0; p.aiSlideSign = 1;
+    p.aiGunT = null; p.aiGunBad = {};    // 这一命正在去捡的枪 / 暂时走不通的拾取点
   }
 
   // 机器人选枪：和玩家同一套枪位规则（有主武器用主武器，其次手枪，最后刀）。
@@ -11907,6 +11908,93 @@ window.SFX_DATA = {
     if (!route || !route.length) return null;
     return { pt: { x: best.x, z: best.z }, rt: route };
   }
+  // 粗略火力评分：让 AI 判断地上的枪是不是比手里的强（只在同枪位之间比较）
+  function aiGunScore(w) {
+    if (!w || w.melee) return 0;
+    const pel = w.pellets || 1;
+    return w.dmg * pel * Math.min(w.rpm || 0, 1000) / 60;
+  }
+  // 这个 bot 现在缺不缺主武器：非军备竞赛，枪位 1 空着、或者那把枪彻底打空了
+  function aiLacksGun(p) {
+    if (isGG() || !p.slots) return false;
+    const id = p.slots[1];
+    if (!id) return true;
+    return (p.mag[id] || 0) + (p.reserve[id] || 0) <= 0;
+  }
+  // 站在枪旁边时 AI 自己拿：空枪位/同款补弹直接拿；槽位已有别的枪时只换明显更好的（不捡破烂）
+  function aiPickupNear(p) {
+    if (isGG()) return;
+    for (let i = 0; i < G.pickups.length; i++) {
+      const it = G.pickups[i];
+      if (!it || !it.active || it.type !== 'weapon') continue;
+      const dx = p.x - it.x, dz = p.z - it.z;
+      if (dx * dx + dz * dz > 1.7 * 1.7) continue;
+      if (Math.abs(p.y - it.y) > 1.7) continue;
+      const w = WEAPONS[WI[it.wid]];
+      if (!w || w.melee) continue;
+      const cur = p.slots[w.slot];
+      if (!cur || cur === w.id) { takeWeapon(p, i); continue; }
+      const cw = WEAPONS[WI[cur]];
+      if (aiGunScore(w) > aiGunScore(cw) * 1.08) takeWeapon(p, i);
+    }
+  }
+  // 缺主武器时挑一把地面长枪：距离优先；队友离得更近且同样缺枪就让给他，避免整队挤到同一把枪上
+  function aiGunPick(p, now) {
+    if (!aiLacksGun(p)) return null;
+    let best = null, bs = 1e9;
+    for (let i = 0; i < G.pickups.length; i++) {
+      const it = G.pickups[i];
+      if (!it || !it.active || it.type !== 'weapon') continue;
+      const w = WEAPONS[WI[it.wid]];
+      if (!w || w.melee || w.slot !== 1) continue;
+      if (p.aiGunBad && p.aiGunBad[i] && now < p.aiGunBad[i]) continue;
+      const d = Math.hypot(it.x - p.x, it.z - p.z) + Math.abs((it.y || 0) - (p.y || 0)) * 1.5;
+      if (d > 48) continue;
+      let closer = false;
+      G.players.forEach(function (o) {
+        if (closer || o === p || !o.ai || o.team !== p.team || o.dead || !o.inPlay || o.spec) return;
+        if (!aiLacksGun(o)) return;
+        if (Math.hypot(it.x - o.x, it.z - o.z) + Math.abs((it.y || 0) - (o.y || 0)) * 1.5 < d - 1.2) closer = true;
+      });
+      if (closer) continue;
+      if (d < bs) { bs = d; best = { i: i, x: it.x, z: it.z, d: d }; }
+    }
+    return best;
+  }
+  // 缺主武器就先去捡枪（和真人一样：开局只有手枪，先找长枪再打架）
+  function aiGunRun(p, now, q, dist) {
+    if (!aiLacksGun(p)) { p.aiGunT = null; return false; }
+    if (q && p.aiVis && dist < 15) return false;       // 近距交战先打，不顶着枪口低头捡枪
+    let t = p.aiGunT;
+    if (!t || !G.pickups[t.i] || !G.pickups[t.i].active) {
+      t = aiGunPick(p, now);
+      if (!t) return false;
+      p.aiGunT = { i: t.i, x: t.x, z: t.z };
+    }
+    const it = G.pickups[t.i];
+    const d2 = Math.hypot(it.x - p.x, it.z - p.z);
+    if (d2 < 1.1) { p.aiGunT = null; return false; }
+    aiPlan(p, it.x, it.z, now);
+    if (now < (p.aiPlanWaitAt || 0)) return false;
+    if (!p.aiPath) {
+      // 走不到（隔着高台、没开的气闸之类）：这把枪 4 秒内不再考虑，换下一把
+      if (!p.aiGunBad) p.aiGunBad = {};
+      p.aiGunBad[t.i] = now + 4000;
+      p.aiGunT = null;
+      return false;
+    }
+    if (p.aiPathI < p.aiPath.length && aiWalk(p)) return true;
+    // 路线走完还没踩到（被矮障碍挡住）：直接朝枪的方向摸过去，贴墙时 aiUnstick 会侧滑
+    let d = Math.atan2(-(it.x - p.x), -(it.z - p.z)) - p.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    p.yaw += d * Math.min(1, AI_SKILL.turnRate * TICK);
+    p.pitch += (0 - p.pitch) * Math.min(1, 6 * TICK);
+    p.input.f = 1;
+    const s = aiMoveGuard(p, now);
+    if (s) { if (s > 0) p.input.r = 1; else p.input.l = 1; }
+    return true;
+  }
   // 没有明确目标（单机打靶 / 目标一时到不了）：在场里巡逻，但只挑「真的能走到」的点。
   // 隔着墙、隔着楼板的点会让 AI 顶着墙原地磨——那就是玩家说的「卡在房间里不出来」。
   function aiWander(p, now) {
@@ -11988,6 +12076,7 @@ window.SFX_DATA = {
     inp.f = 0; inp.b = 0; inp.l = 0; inp.r = 0; inp.jump = 0; inp.crouch = 0; inp.walk = 0;
     if (p.reloading) return;                        // 换弹时站住不动
     aiPickWeapon(p);                                // 在主武器/手枪/刀之间按自己的枪位挑一把
+    aiPickupNear(p);                                // 踩到地上的枪：空枪位直接拿，槽里已有枪只换更好的
     if (!p.aiScanAt || now >= p.aiScanAt) { p.aiScanAt = now + AI_SKILL.scanMs + Math.random() * 35; aiScan(p, now); }   // 错开 35ms 内随机，避免所有 bot 同一帧一起扫
     const q = p.aiTarget ? G.players.get(p.aiTarget) : null;
     if (!q || q.dead || !q.inPlay || q.spec || q.team === p.team) {
@@ -11999,6 +12088,8 @@ window.SFX_DATA = {
     const dist = Math.hypot(q.x - p.x, q.z - p.z);
     // 空间站气闸没开：看得见人就先打，看不见就先去拉闸
     if (!p.aiVis && stAiLever(p, now)) { aiUnstick(p, now); return; }
+    // 手里没长枪（团队死斗开局只有手枪）：先绕去捡最近的枪，捡到再正常作战
+    if (aiGunRun(p, now, q, dist)) { aiUnstick(p, now); return; }
     if (p.aiVis) aiFight(p, q, dist, now); else aiChase(p, q, now);
     aiUnstick(p, now);
   }
@@ -14194,7 +14285,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.31';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.32';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -15953,14 +16044,16 @@ window.SFX_DATA = {
 
   /* ==================== 受击方向指示（照 CS 1.6 原版） ====================
      准星四周上 / 下 / 左 / 右四片红色弯月（见 index.html #dmgdir）。
-     规则：本机因攻击掉血时，按「受击来源相对当前视线的象限」点亮对应一片——
-     正前 → 上，正后 → 下，左侧 → 左，右侧 → 右；方向在受击瞬间按当时朝向锁定，
-     不随之后转视角移动。约 1.25 秒后淡出，同一方向再次受击重新计时；死亡 / 观战不显示。 */
+     规则：本机因攻击掉血时，记录「受击来源相对本机玩家的世界位移」，每帧按当前视线方向
+     重新判定所在象限——正前 → 上，正后 → 下，左侧 → 左，右侧 → 右（与原版一致：
+     指示随视角转动，转身后方向跟着变）。约 1.25 秒后淡出，同一方向再次受击重新计时；
+     多个方向同时受击各自计时叠加；死亡 / 观战不显示。 */
   const DMGDIR_IDS = ['dmgT', 'dmgR', 'dmgB', 'dmgL'];   // 顺序：前 / 右 / 后 / 左
   const DMGDIR_TIME = 1250;      // 整片指示的显示时长（ms）
   const DMGDIR_FADE = 500;       // 末尾淡出时长（ms）
   const DMGDIR_ALPHA = 0.68;     // 峰值不透明度（原版是半透明纯红）
-  const dmgDirUntil = [0, 0, 0, 0];
+  const DMGDIR_MAX = 12;         // 同时保留的受击记录上限（超出丢最旧的）
+  const dmgDirHits = [];         // { dx, dz, until } —— 攻击者相对本机的世界位移 + 过期时刻
   const dmgDirShown = [-1, -1, -1, -1];
   let dmgDirEls = null;
 
@@ -15971,27 +16064,65 @@ window.SFX_DATA = {
     return dmgDirEls;
   }
 
+  // 世界位移 (dx,dz) 在当前视线下的象限：0 前 / 1 右 / 2 后 / 3 左
+  function dmgDirQuadrant(dx, dz, yaw) {
+    // 前向 = (-sin yaw, -cos yaw)，右向 = (cos yaw, -sin yaw)
+    const front = -(dx * Math.sin(yaw) + dz * Math.cos(yaw));
+    const side = dx * Math.cos(yaw) - dz * Math.sin(yaw);
+    if (Math.abs(front) >= Math.abs(side)) return front >= 0 ? 0 : 2;   // 前 / 后
+    return side >= 0 ? 1 : 3;                                           // 右 / 左
+  }
+
+  // 按当前朝向重算四片不透明度并写 DOM（数值变化 > 0.004 才写）
+  function dmgDirPaint(now) {
+    const els = dmgDirEnsure();
+    const hideAll = !local || local.dead || G.spectate || G.mode !== 'playing';
+    const a4 = [0, 0, 0, 0];
+    if (!hideAll) {
+      const yaw = local.yaw;
+      for (let i = 0; i < dmgDirHits.length; i++) {
+        const h = dmgDirHits[i];
+        const remain = h.until - now;
+        if (remain <= 0) continue;
+        const a = DMGDIR_ALPHA * Math.min(1, remain / DMGDIR_FADE);
+        const q = dmgDirQuadrant(h.dx, h.dz, yaw);
+        if (a > a4[q]) a4[q] = a;
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const a = a4[i];
+      if (a === 0 ? dmgDirShown[i] !== 0 : Math.abs(a - dmgDirShown[i]) > 0.004) {
+        if (els[i]) els[i].style.opacity = a;
+        dmgDirShown[i] = a;
+      }
+    }
+  }
+
   function showDamageDir(dx, dz) {
     if (!local || local.dead || G.spectate) return;
     const d = Math.hypot(dx, dz);
     if (d < 0.05) return;
-    // 相对当前朝向：前向 = (-sin yaw, -cos yaw)，右向 = (cos yaw, -sin yaw)
-    const front = -(dx * Math.sin(local.yaw) + dz * Math.cos(local.yaw));
-    const side = dx * Math.cos(local.yaw) - dz * Math.sin(local.yaw);
-    let idx;
-    if (Math.abs(front) >= Math.abs(side)) idx = front >= 0 ? 0 : 2;   // 前 / 后
-    else idx = side >= 0 ? 1 : 3;                                      // 右 / 左
     const now = performance.now();
-    dmgDirUntil[idx] = now + DMGDIR_TIME;
-    const els = dmgDirEnsure();
-    if (els[idx]) {
-      els[idx].style.opacity = DMGDIR_ALPHA;
-      dmgDirShown[idx] = DMGDIR_ALPHA;
+    // 清掉已过期的记录；同一方向（夹角极小）的重复命中只刷新计时，不堆叠
+    for (let i = dmgDirHits.length - 1; i >= 0; i--) {
+      if (dmgDirHits[i].until <= now) dmgDirHits.splice(i, 1);
     }
+    let merged = false;
+    for (let i = 0; i < dmgDirHits.length; i++) {
+      const h = dmgDirHits[i];
+      const hd = Math.hypot(h.dx, h.dz) || 1;
+      if ((h.dx * dx + h.dz * dz) / (hd * d) > 0.999) { h.until = now + DMGDIR_TIME; merged = true; break; }
+    }
+    if (!merged) {
+      if (dmgDirHits.length >= DMGDIR_MAX) dmgDirHits.shift();
+      dmgDirHits.push({ dx: +dx, dz: +dz, until: now + DMGDIR_TIME });
+    }
+    dmgDirPaint(now);
     if (window.__IAtest) {
       G.dbgDmgDir = {
-        dir: ['front', 'right', 'back', 'left'][idx],
-        front: +front.toFixed(2), side: +side.toFixed(2),
+        dir: ['front', 'right', 'back', 'left'][dmgDirQuadrant(dx, dz, local.yaw)],
+        front: +(-(dx * Math.sin(local.yaw) + dz * Math.cos(local.yaw))).toFixed(2),
+        side: +(dx * Math.cos(local.yaw) - dz * Math.sin(local.yaw)).toFixed(2),
         at: +now.toFixed(1)
       };
     }
@@ -16000,18 +16131,10 @@ window.SFX_DATA = {
   // 主循环每帧调用：按剩余时间算每片指示的不透明度并淡出（没有活跃指示时零 DOM 写入）
   function updateDamageDir(now) {
     if (!dmgDirEls) return;
-    const hideAll = !local || local.dead || G.spectate || G.mode !== 'playing';
-    for (let i = 0; i < 4; i++) {
-      let a = 0;
-      if (!hideAll) {
-        const remain = dmgDirUntil[i] - now;
-        if (remain > 0) a = DMGDIR_ALPHA * Math.min(1, remain / DMGDIR_FADE);
-      }
-      if (a === 0 ? dmgDirShown[i] !== 0 : Math.abs(a - dmgDirShown[i]) > 0.004) {
-        if (dmgDirEls[i]) dmgDirEls[i].style.opacity = a;
-        dmgDirShown[i] = a;
-      }
-    }
+    let live = false;
+    for (let i = 0; i < dmgDirHits.length; i++) { if (dmgDirHits[i].until > now) { live = true; break; } }
+    if (!live && dmgDirShown[0] === 0 && dmgDirShown[1] === 0 && dmgDirShown[2] === 0 && dmgDirShown[3] === 0) return;
+    dmgDirPaint(now);
   }
 
   /* ==================== 准星自定义（仿无畏契约：中心点 / 内线 / 外线 / 轮廓） ==================== */

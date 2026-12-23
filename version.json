@@ -1,12 +1,12 @@
 {
-  "ver": "1.21.31",
-  "apk": "https://gcore.jsdelivr.net/gh/icearena/icearena.github.io@main/downloads/ICE-ARENA-1.21.31.apk",
-  "size": 1598726,
-  "md5": "B3BBDDE28AD5131EDB5ACFE117B3346F",
+  "ver": "1.21.32",
+  "apk": "https://gcore.jsdelivr.net/gh/icearena/icearena.github.io@main/downloads/ICE-ARENA-1.21.32.apk",
+  "size": 1602822,
+  "md5": "C7104C770E96489A5938C11D184CB58D",
   "page": "https://icearena.github.io/",
   "mirrors": [
-    "https://testingcf.jsdelivr.net/gh/icearena/icearena.github.io@main/downloads/ICE-ARENA-1.21.31.apk",
-    "https://raw.githubusercontent.com/icearena/icearena.github.io/main/downloads/ICE-ARENA-1.21.31.apk",
-    "https://icearena.github.io/downloads/ICE-ARENA-1.21.31.apk"
+    "https://testingcf.jsdelivr.net/gh/icearena/icearena.github.io@main/downloads/ICE-ARENA-1.21.32.apk",
+    "https://raw.githubusercontent.com/icearena/icearena.github.io/main/downloads/ICE-ARENA-1.21.32.apk",
+    "https://icearena.github.io/downloads/ICE-ARENA-1.21.32.apk"
   ]
 }
