@@ -221,6 +221,11 @@
   #hitmarker.on{opacity:1;}
   #hitmarker.on.head i{background:#ff5d4a;box-shadow:0 0 6px rgba(255,80,60,.9);}
 
+  /* ---- 受击方向指示（照 CS 1.6 原版：准星四周上/下/左/右四片半透明红弯月，按受击来源方向亮起后淡出） ---- */
+  #dmgdir{position:absolute;left:50%;top:50%;width:min(52vh,430px);height:min(52vh,430px);
+          transform:translate(-50%,-50%);z-index:6;pointer-events:none;overflow:visible;}
+  #dmgdir path{fill:#ff1e12;opacity:0;}
+
   #vitals{position:absolute;left:26px;bottom:22px;display:flex;align-items:flex-end;gap:9px;}
   #hp{font-size:46px;font-weight:800;line-height:.9;color:#9ff7c0;text-shadow:0 2px 14px rgba(0,0,0,.8);}
   #hp.low{color:#ff7b6b;}
@@ -789,6 +794,12 @@ input[type=range]:focus{border:none;box-shadow:none;}
 
   <div id="crosshair"></div>
   <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+  <svg id="dmgdir" viewBox="-120 -120 240 240" aria-hidden="true">
+    <path id="dmgT" transform="rotate(0)" d="M -38 -88 C -28 -74 -15 -63.5 0 -63.5 C 15 -63.5 28 -74 38 -88 C 30 -79 16 -74.5 0 -74.5 C -16 -74.5 -30 -79 -38 -88 Z"/>
+    <path id="dmgR" transform="rotate(90)" d="M -38 -88 C -28 -74 -15 -63.5 0 -63.5 C 15 -63.5 28 -74 38 -88 C 30 -79 16 -74.5 0 -74.5 C -16 -74.5 -30 -79 -38 -88 Z"/>
+    <path id="dmgB" transform="rotate(180)" d="M -38 -88 C -28 -74 -15 -63.5 0 -63.5 C 15 -63.5 28 -74 38 -88 C 30 -79 16 -74.5 0 -74.5 C -16 -74.5 -30 -79 -38 -88 Z"/>
+    <path id="dmgL" transform="rotate(270)" d="M -38 -88 C -28 -74 -15 -63.5 0 -63.5 C 15 -63.5 28 -74 38 -88 C 30 -79 16 -74.5 0 -74.5 C -16 -74.5 -30 -79 -38 -88 Z"/>
+  </svg>
 
   <div id="vitals">
     <div id="hp">100</div>
@@ -12743,6 +12754,21 @@ window.SFX_DATA = {
     if (dmg > 0) victim.hp -= dmg;
     victim.lastHitBy = shooter.id;
 
+    // 受击方向指示（CS 1.6 原版规则）：本机被打直接按攻击者方位点亮对应方向；
+    // 联机客户端被打由房主把「攻击者相对受害者的水平位移」下发过去，由客户端按自己当时的朝向判定象限
+    if (dmg > 0) {
+      const ddx = shooter.x - victim.x, ddz = shooter.z - victim.z;
+      if (victim.id === G.localId) {
+        showDamageDir(ddx, ddz);
+      } else if (G.isHost && victim.id !== G.localId) {
+        const tDir = performance.now();
+        if (tDir - (victim._dirMsgAt || 0) >= 25) {   // 霰弹多弹丸同帧命中，只发一条
+          victim._dirMsgAt = tDir;
+          sendToPid(victim.id, { t: 'hitdir', dx: +ddx.toFixed(2), dz: +ddz.toFixed(2) });
+        }
+      }
+    }
+
     if (shooter.id === G.localId) {
       if (hadArmor) Snd.armorHit();
     }
@@ -13823,6 +13849,12 @@ window.SFX_DATA = {
       return;
     }
 
+    if (msg.t === 'hitdir') {
+      // 房主下发：本机被打时攻击者相对自己的水平位移（dx,dz）
+      showDamageDir(+msg.dx || 0, +msg.dz || 0);
+      return;
+    }
+
     if (msg.t === 'stats') {
       // 房主开新局清零人头/死亡：客户端照做，计分板不继承上一局
       (msg.ids || []).forEach(function (id) {
@@ -14162,7 +14194,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.30';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.31';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
@@ -15919,6 +15951,69 @@ window.SFX_DATA = {
     d._t = setTimeout(function () { d.style.opacity = 0; }, 260);
   }
 
+  /* ==================== 受击方向指示（照 CS 1.6 原版） ====================
+     准星四周上 / 下 / 左 / 右四片红色弯月（见 index.html #dmgdir）。
+     规则：本机因攻击掉血时，按「受击来源相对当前视线的象限」点亮对应一片——
+     正前 → 上，正后 → 下，左侧 → 左，右侧 → 右；方向在受击瞬间按当时朝向锁定，
+     不随之后转视角移动。约 1.25 秒后淡出，同一方向再次受击重新计时；死亡 / 观战不显示。 */
+  const DMGDIR_IDS = ['dmgT', 'dmgR', 'dmgB', 'dmgL'];   // 顺序：前 / 右 / 后 / 左
+  const DMGDIR_TIME = 1250;      // 整片指示的显示时长（ms）
+  const DMGDIR_FADE = 500;       // 末尾淡出时长（ms）
+  const DMGDIR_ALPHA = 0.68;     // 峰值不透明度（原版是半透明纯红）
+  const dmgDirUntil = [0, 0, 0, 0];
+  const dmgDirShown = [-1, -1, -1, -1];
+  let dmgDirEls = null;
+
+  function dmgDirEnsure() {
+    if (!dmgDirEls) {
+      dmgDirEls = DMGDIR_IDS.map(function (id) { return $(id); });
+    }
+    return dmgDirEls;
+  }
+
+  function showDamageDir(dx, dz) {
+    if (!local || local.dead || G.spectate) return;
+    const d = Math.hypot(dx, dz);
+    if (d < 0.05) return;
+    // 相对当前朝向：前向 = (-sin yaw, -cos yaw)，右向 = (cos yaw, -sin yaw)
+    const front = -(dx * Math.sin(local.yaw) + dz * Math.cos(local.yaw));
+    const side = dx * Math.cos(local.yaw) - dz * Math.sin(local.yaw);
+    let idx;
+    if (Math.abs(front) >= Math.abs(side)) idx = front >= 0 ? 0 : 2;   // 前 / 后
+    else idx = side >= 0 ? 1 : 3;                                      // 右 / 左
+    const now = performance.now();
+    dmgDirUntil[idx] = now + DMGDIR_TIME;
+    const els = dmgDirEnsure();
+    if (els[idx]) {
+      els[idx].style.opacity = DMGDIR_ALPHA;
+      dmgDirShown[idx] = DMGDIR_ALPHA;
+    }
+    if (window.__IAtest) {
+      G.dbgDmgDir = {
+        dir: ['front', 'right', 'back', 'left'][idx],
+        front: +front.toFixed(2), side: +side.toFixed(2),
+        at: +now.toFixed(1)
+      };
+    }
+  }
+
+  // 主循环每帧调用：按剩余时间算每片指示的不透明度并淡出（没有活跃指示时零 DOM 写入）
+  function updateDamageDir(now) {
+    if (!dmgDirEls) return;
+    const hideAll = !local || local.dead || G.spectate || G.mode !== 'playing';
+    for (let i = 0; i < 4; i++) {
+      let a = 0;
+      if (!hideAll) {
+        const remain = dmgDirUntil[i] - now;
+        if (remain > 0) a = DMGDIR_ALPHA * Math.min(1, remain / DMGDIR_FADE);
+      }
+      if (a === 0 ? dmgDirShown[i] !== 0 : Math.abs(a - dmgDirShown[i]) > 0.004) {
+        if (dmgDirEls[i]) dmgDirEls[i].style.opacity = a;
+        dmgDirShown[i] = a;
+      }
+    }
+  }
+
   /* ==================== 准星自定义（仿无畏契约：中心点 / 内线 / 外线 / 轮廓） ==================== */
   function chDefaults() {
     return {
@@ -16548,6 +16643,7 @@ window.SFX_DATA = {
 
     hudTimer += dt;
     if (hudTimer > 0.08) { hudTimer = 0; updateHUD(); }
+    updateDamageDir(now);
   }
 
   function tickOnce(now) {
