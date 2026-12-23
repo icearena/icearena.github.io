@@ -10932,6 +10932,7 @@ window.SFX_DATA = {
     p.aiTarget = 0; p.aiVis = false; p.aiSeeAt = 0; p.aiScanAt = 0;
     p.aiBurst = 0; p.aiBurstMax = 4 + Math.floor(Math.random() * 4);
     p.aiPauseUntil = 0; p.aiStrafeAt = 0; p.aiStrafeSign = 1;
+    p.aiFarMode = false; p.aiSideOnly = false;
     p.aiCrouchUntil = 0; p.aiCrouchDecideAt = 0;
     p.aiPosAt = 0; p.aiPosX = p.x; p.aiPosZ = p.z;
     p.aiDetourUntil = 0; p.aiDetourSign = 1;
@@ -11624,7 +11625,10 @@ window.SFX_DATA = {
     if (w.melee) { if (p.aiSeeAt) aiMelee(p, q, dist, now); return; }   // 刀：不射击，改成贴上去砍
     const g = aiGun(w);
     if (now - p.aiSeeAt < g.react) return;
-    if (dist > g.fire) return;
+    // 超出本枪最佳射程但人还在视线内：不再干等走近了才开枪——
+    // 边走边按「远距压制」节奏零星点射（组更短、间隔更长、准头更散），短枪人机也是端着枪压上去的
+    const farShot = dist > g.fire;
+    if (farShot && dist > g.fire * 1.6 + 1.5) return;
     const ey = p.y + eyeOffset(p);
     const dx = q.x - p.x, dz = q.z - p.z;
     const flat = Math.max(0.4, Math.hypot(dx, dz));
@@ -11636,10 +11640,17 @@ window.SFX_DATA = {
     const tol = g.hold ? 0.035 : 0.06;
     if (Math.abs(dy) > tol || Math.abs(wantPitch - p.pitch) > tol) return;    // 还没转到位
     if (now < (p.aiPauseUntil || 0)) return;                                  // 点射之间的停顿
+    if (p.aiFarMode !== farShot) {
+      // 进出最佳射程时重置点射节奏：远距模式只点 1~2 发，且先压一小口气
+      p.aiFarMode = farShot;
+      p.aiBurst = 0;
+      p.aiBurstMax = farShot ? (1 + (Math.random() < 0.4 ? 1 : 0)) : (g.bMin + Math.floor(Math.random() * (g.bMax - g.bMin + 1)));
+      p.aiPauseUntil = now + (farShot ? 160 + Math.random() * 240 : 0);
+    }
     if ((p.aiBurst || 0) >= (p.aiBurstMax || g.bMax)) {
       p.aiBurst = 0;
-      p.aiBurstMax = g.bMin + Math.floor(Math.random() * (g.bMax - g.bMin + 1));
-      p.aiPauseUntil = now + g.pause + Math.random() * 130;
+      p.aiBurstMax = farShot ? (1 + (Math.random() < 0.4 ? 1 : 0)) : (g.bMin + Math.floor(Math.random() * (g.bMax - g.bMin + 1)));
+      p.aiPauseUntil = now + (farShot ? g.pause * 1.8 + 160 : g.pause) + Math.random() * 130;
       return;
     }
     const mag = p.mag[w.id] || 0;
@@ -11648,7 +11659,7 @@ window.SFX_DATA = {
     p.mag[w.id] = mag - 1;
     p.aiBurst = (p.aiBurst || 0) + 1;
     const moving = (p.input.f || p.input.b || p.input.l || p.input.r) ? 1.7 : 1;
-    const e = g.err * moving * (p.input.crouch ? 0.7 : 1);
+    const e = g.err * moving * (p.input.crouch ? 0.7 : 1) * (farShot ? 2.1 : 1);
     hostFire(p, p.yaw + (Math.random() - 0.5) * 2 * e, p.pitch + (Math.random() - 0.5) * 2 * e, p.weapon, false);
   }
   // 太远要压上：优先沿网格路线走（绕墙、绕箱子、借掩体），而不是朝敌人直线插过去。
@@ -11673,9 +11684,36 @@ window.SFX_DATA = {
     }
     const s = aiMoveGuard(p, now);
     if (dist > g.far * per.rangeK) {
-      if (!aiPush(p, q, now)) {                       // 有路线就沿路线压上
-        inp.f = 1;                                    // 路线不通才直走，并靠卡墙检测斜着绕
+      // 已经进到「能远距压制点射」的距离、又看得见人（视线通）：不走寻路了（寻路会一直把脸拧向路点
+      // 导致瞄不准、也开不了枪），直接面朝敌人前进 + 左右横移压上去，边走边点射。
+      // 真人拿短枪压上去就是这么走的：脸对着人，身子左右晃。
+      // 正面直推如果被矮箱子/墙边卡住（aiUnstick 侧滑中），就退回寻路压上
+      const squeeze = !g.hold && dist < g.fire * 1.6 + 3 && !(now < (p.aiSlideUntil || 0));
+      if (squeeze) {
+        if (!p.aiStrafeAt || now >= p.aiStrafeAt) {
+          p.aiStrafeAt = now + AI_SKILL.strafeMs * (0.55 + Math.random() * 0.5);
+          p.aiStrafeSign = Math.random() < 0.5 ? -1 : 1;
+          p.aiSideOnly = Math.random() < 0.28;        // 这一拍纯横移不前进，下一拍继续压
+        }
+        inp.f = p.aiSideOnly ? 0 : 1;
+        if (p.aiStrafeSign > 0) inp.r = 1; else inp.l = 1;
         if (s) { if (s > 0) inp.r = 1; else inp.l = 1; }
+        p.aiPath = null; p.aiPathI = 0;
+      } else {
+        if (!aiPush(p, q, now)) {                     // 有路线就沿路线压上
+          inp.f = 1;                                  // 路线不通才直走，并靠卡墙检测斜着绕
+          if (s) { if (s > 0) inp.r = 1; else inp.l = 1; }
+        }
+        // 压上途中也走位：隔一会儿换方向斜着推进，不要直挺挺一条线走过去
+        if (!g.hold) {
+          if (!p.aiStrafeAt || now >= p.aiStrafeAt) {
+            p.aiStrafeAt = now + AI_SKILL.strafeMs * (0.6 + Math.random() * 0.55);
+            p.aiStrafeSign = Math.random() < 0.5 ? -1 : 1;
+            p.aiSideOnly = Math.random() < 0.32;
+          }
+          if (p.aiStrafeSign > 0) inp.r = 1; else inp.l = 1;
+          if (s) { if (s > 0) inp.r = 1; else inp.l = 1; }
+        }
       }
     } else if (dist < g.near && !g.rush) {
       inp.b = 1;                                      // 长枪被贴脸：边退边打，不站着挨喷
@@ -14124,7 +14162,7 @@ window.SFX_DATA = {
   // 触屏灵敏度补偿：宽屏手机转一屏约等于桌面端同样的角度
   const TOUCH_SENS_BOOST = Math.max(1, Math.min(2.6, 1440 / Math.max(360, innerWidth)));
   let EDIT = false;   // 移动端键位编辑模式
-  const APP_VER = '1.21.29';   // 显示在菜单/设置里，改包时一起改
+  const APP_VER = '1.21.30';   // 显示在菜单/设置里，改包时一起改
   let TOUCH_DEAD = 0.28;     // 摇杆死区（半径比例），可在按键布局里调
   let TOUCH_RESET = null;    // 由 initTouchLayout 注入：恢复默认按键布局
   const IS_TOUCH = (navigator.maxTouchPoints || 0) > 0 &&
